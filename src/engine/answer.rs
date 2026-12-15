@@ -3,7 +3,7 @@ use super::{
     completion::projection_strength,
     concept_answer::{ConceptAnswer, LiveConceptAnswer},
     interpolation::Probability,
-    CompletionGrade, CompletionResult, ConceptId, Pangine,
+    CompletionAlignment, CompletionGrade, CompletionResult, ConceptId, Pangine,
 };
 use crate::Relevance;
 use std::cmp::Reverse;
@@ -116,6 +116,7 @@ impl AnswerView {
         }
 
         let support = pangine.completion_projection_support(&self.answer.result, &self.projection)?;
+        let mut alignments = pangine.completion_projection_alignments(&self.answer.result, &self.projection)?;
         let probabilities = pangine.projection_probabilities(&self.answer.result, &self.projection)?;
         let mut complete_rows = BTreeMap::new();
         for completion in &self.answer.result.completions {
@@ -130,13 +131,17 @@ impl AnswerView {
                 let probability = probabilities.get(&value).copied().unwrap_or(Probability::ZERO);
                 let support = derivations
                     .into_iter()
-                    .map(|((grade, _, sources), weight)| AnswerSupport {
-                        grade,
-                        weight,
-                        sources: sources
-                            .into_iter()
-                            .map(|source| AnswerSource { subject: source.subject().clone(), concept: source.concept, relevance: source.relevance })
-                            .collect(),
+                    .map(|((grade, factor, sources), weight)| {
+                        let support_alignments = alignments.remove(&(value.clone(), (grade, factor, sources.clone()))).unwrap_or_default();
+                        AnswerSupport {
+                            grade,
+                            weight,
+                            sources: sources
+                                .into_iter()
+                                .map(|source| AnswerSource { subject: source.subject().clone(), concept: source.concept, relevance: source.relevance })
+                                .collect(),
+                            alignments: support_alignments,
+                        }
                     })
                     .collect();
                 Some(AnswerPossibility {
@@ -263,6 +268,7 @@ pub struct AnswerSupport {
     grade: CompletionGrade,
     weight: Relevance,
     sources: Vec<AnswerSource>,
+    alignments: Vec<CompletionAlignment>,
 }
 
 impl AnswerSupport {
@@ -279,6 +285,12 @@ impl AnswerSupport {
     /// Returns the distinct sources whose counts multiply into the weight.
     pub fn sources(&self) -> &[AnswerSource] {
         &self.sources
+    }
+
+    /// Returns the differing question-to-case name alignments behind a
+    /// generalized support, or an empty slice for exact and composed supports.
+    pub fn alignments(&self) -> &[CompletionAlignment] {
+        &self.alignments
     }
 }
 
@@ -383,7 +395,10 @@ impl Pangine {
     fn owns_answer(&self, answer: &Answer) -> bool {
         self.owns(&answer.shape)
             && self.owns(answer.result.question())
-            && answer.result.completions().iter().all(|completion| completion.bindings().all(|(percept, value)| self.owns(percept) && self.owns(value)))
+            && answer.result.completions().iter().all(|completion| {
+                completion.bindings().all(|(percept, value)| self.owns(percept) && self.owns(value))
+                    && completion.alignments().iter().all(|alignment| self.owns(alignment.question()) && self.owns(alignment.case_value()))
+            })
     }
 
     fn publish_answer(&mut self, answer: &Answer) -> Result<Answer, AnswerPublicationError> {

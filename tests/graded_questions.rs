@@ -380,6 +380,169 @@ fn every_view_of_a_graded_answer_reads_one_distribution() {
     assert!(mixed_grades >= 16, "the generated answers must mix exact rows with composed or generalized ones: {mixed_grades}");
 }
 
+#[test]
+fn structured_generalized_answers_map_unambiguous_names_into_question_terms() {
+    let mut pangine = Pangine::new();
+    must_ref(&mut pangine, "{families} ~= ([Tom]->[parent-of]->[Bob])([Bob]->[parent-of]->[Ann])([Tom]->[plan]->([Bob]->[guides]->[Ann]))");
+    must_ref(&mut pangine, "{families} @~ ([Joe]->[parent-of]->[Sue])([Sue]->[parent-of]->[Kim])([Joe]->[plan]->{step})");
+    assert_eq!(must_ref(&mut pangine, "${step}"), must_ref(&mut pangine, "[Sue]->[guides]->[Kim]"));
+
+    // Unordered compound answers also map aligned names while keeping
+    // unaligned labels intact.
+    must_ref(&mut pangine, "{groups} ~= ([Tom]->[parent-of]->[Bob])([Bob]->[parent-of]->[Ann])([Tom]->[roles]->(([Bob]->[mentor])([Ann]->[student])))");
+    must_ref(&mut pangine, "{groups} @~ ([Joe]->[parent-of]->[Sue])([Sue]->[parent-of]->[Kim])([Joe]->[roles]->{roles})");
+    assert_eq!(must_ref(&mut pangine, "${roles}"), must_ref(&mut pangine, "([Sue]->[mentor])([Kim]->[student])"));
+
+    // When two distinct question names align to the same case name, that
+    // reverse mapping is ambiguous and stays literal while unambiguous names
+    // still map back.
+    must_ref(&mut pangine, "{ambiguous} ~= ([X]->[rel]->[X])([X]->[tag]->([X]->[Y]))");
+    must_ref(&mut pangine, "{ambiguous} @~ ([A]->[rel]->[B])([A]->[tag]->{pair})");
+    assert_eq!(must_ref(&mut pangine, "${pair}"), must_ref(&mut pangine, "[X]->[Y]"));
+}
+
+#[test]
+fn large_multi_clause_graphs_generalize_without_combinatorial_blowup() {
+    // 38-relationship circuit-shaped graphs: the shape that caused an OOM under
+    // 1.0.0's eager Cartesian join now solves cleanly with branch-and-bound.
+    fn circuit_graph(prefix: &str, role: Option<&str>) -> String {
+        let mut clauses = Vec::new();
+        for node in 0..16 {
+            let kind = if node % 3 == 0 { "attn" } else { "mlp" };
+            clauses.push(format!("([{prefix}-n{node}]->[kind]->[{kind}])"));
+        }
+        for node in 0..15 {
+            clauses.push(format!("([{prefix}-n{node}]->[edge]->[{prefix}-n{}])", node + 1));
+        }
+        for step in 0..6 {
+            clauses.push(format!("([{prefix}-n{}]->[skip]->[{prefix}-n{}])", step * 2, step * 2 + 3));
+        }
+        match role {
+            Some(role) => clauses.push(format!("([{prefix}-n15]->[role]->[{role}])")),
+            None => clauses.push(format!("([{prefix}-n15]->[role]->{{role}})")),
+        }
+        assert_eq!(clauses.len(), 38);
+        clauses.concat()
+    }
+
+    let mut pangine = Pangine::new();
+    for index in 0..10 {
+        let role = if index < 7 { "aggregator" } else { "router" };
+        let experience = circuit_graph(&format!("c{index}"), Some(role));
+        must_ref(&mut pangine, &format!("{{circuits}} ~= {experience}"));
+    }
+
+    let memory = pangine.reference_percept("circuits");
+    let question = must_ref(&mut pangine, &circuit_graph("query", None));
+    let result = pangine.complete_graded(&memory, &question).expect("graded circuit completion");
+    assert!(!result.generalization_budget_exceeded(), "38-clause circuit alignment should finish within default budget");
+    assert_eq!(result.completions().len(), 10);
+
+    must_ref(&mut pangine, &format!("{{circuits}} @~ {}", circuit_graph("query", None)));
+    assert_eq!(readings(&mut pangine, "{role}"), vec![("[aggregator]".to_owned(), 0.7), ("[router]".to_owned(), 0.3)]);
+    assert_eq!(must_ref(&mut pangine, "^{role}"), must_ref(&mut pangine, "[aggregator]"));
+}
+
+#[test]
+fn generalization_step_budget_skips_exceeded_experiences_identically_across_partitions() {
+    let mut single = Pangine::new();
+    let mut divided = Pangine::new();
+    assert!(divided.set_partitions(3));
+
+    // A symmetric multi-clause case where exploring all alignments needs more
+    // than 2 steps, alongside an unrelated case that finishes immediately.
+    let symmetric = "([t1]->[e]->[t2])([t2]->[e]->[t3])([t3]->[e]->[t4])([t4]->[e]->[t1])([t1]->[out]->[good])";
+    let simple = "([q1]->[only]->[ok])";
+    for engine in [&mut single, &mut divided] {
+        must_ref(engine, &format!("{{m}} ~= {symmetric}"));
+        must_ref(engine, &format!("{{m}} ~= {simple}"));
+        engine.set_generalization_step_budget(2);
+    }
+
+    let question_text = "([a1]->[e]->[a2])([a2]->[e]->[a3])([a3]->[e]->[a4])([a4]->[e]->[a1])([a1]->[out]->{ans})";
+    let single_mem = single.reference_percept("m");
+    let single_q = must_ref(&mut single, question_text);
+    let single_res = single.complete_graded(&single_mem, &single_q).expect("bounded single result");
+
+    let divided_mem = divided.reference_percept("m");
+    let divided_q = must_ref(&mut divided, question_text);
+    let divided_res = divided.complete_graded(&divided_mem, &divided_q).expect("bounded divided result");
+
+    assert!(single_res.generalization_budget_exceeded());
+    assert!(divided_res.generalization_budget_exceeded());
+    assert!(single_res.completions().is_empty(), "skipped experiences must not emit unproven distances");
+    assert!(divided_res.completions().is_empty());
+    let skipped_single = single_res.skipped_generalizations().iter().map(|c| single.format_concept(c, false)).collect::<Vec<_>>();
+    let skipped_divided = divided_res.skipped_generalizations().iter().map(|c| divided.format_concept(c, false)).collect::<Vec<_>>();
+    assert_eq!(skipped_single, skipped_divided);
+    assert_eq!(skipped_single.len(), 1);
+
+    // Raising the budget completes the alignment identically in both engines.
+    for engine in [&mut single, &mut divided] {
+        engine.set_generalization_step_budget(Pangine::DEFAULT_GENERALIZATION_STEP_BUDGET);
+    }
+    let single_full = single.complete_graded(&single_mem, &single_q).expect("full single result");
+    let divided_full = divided.complete_graded(&divided_mem, &divided_q).expect("full divided result");
+    assert!(!single_full.generalization_budget_exceeded());
+    assert!(!divided_full.generalization_budget_exceeded());
+    assert_eq!(single_full.completions().len(), divided_full.completions().len());
+    assert!(!single_full.completions().is_empty());
+}
+
+#[test]
+fn generalized_answers_expose_name_alignments_through_api_transport_and_adjustments() {
+    let mut pangine = Pangine::new();
+    must_ref(&mut pangine, "{families} ~= ([Tom]->[parent-of]->[Bob])([Bob]->[parent-of]->[Ann])([Tom]->[grandparent-of]->[Ann])");
+    let question_text = "([Joe]->[parent-of]->[Sue])([Sue]->[parent-of]->[Kim])([Joe]->[grandparent-of]->{who})";
+    let families = pangine.reference_percept("families");
+    let question = must_ref(&mut pangine, question_text);
+
+    let result = pangine.complete_graded(&families, &question).expect("graded completion");
+    assert_eq!(result.completions().len(), 1);
+    let mut row_pairs = result.completions()[0]
+        .alignments()
+        .iter()
+        .map(|a| (pangine.format_concept(a.question(), false), pangine.format_concept(a.case_value(), false)))
+        .collect::<Vec<_>>();
+    row_pairs.sort();
+    assert_eq!(row_pairs, vec![("[Joe]".to_owned(), "[Tom]".to_owned()), ("[Kim]".to_owned(), "[Ann]".to_owned()), ("[Sue]".to_owned(), "[Bob]".to_owned())]);
+
+    // Alignments survive Answer inspection and cross-engine transport.
+    must_ref(&mut pangine, &format!("{{families}} @~ {question_text}"));
+    let who = pangine.reference_percept("who");
+    let live_value = pangine.linked_answer_value(&who).expect("linked answer");
+    let spelling = pangine.format_concept(&live_value, false);
+
+    let mut restored = Pangine::new();
+    let transported = must_ref(&mut restored, &spelling);
+    assert!(restored.install_answer_value(&transported));
+    let restored_who = restored.reference_percept("who");
+    let view = restored.answer_view(&restored_who).expect("restored view");
+    let possibilities = view.possibilities(&mut restored).expect("restored possibilities");
+    let mut support_pairs = possibilities[0].support()[0]
+        .alignments()
+        .iter()
+        .map(|a| (restored.format_concept(a.question(), false), restored.format_concept(a.case_value(), false)))
+        .collect::<Vec<_>>();
+    support_pairs.sort();
+    assert_eq!(support_pairs, row_pairs);
+
+    // Split alignments report every distinct case value a repeated question
+    // name mapped onto.
+    must_ref(&mut pangine, "{split} ~= ([X]->[rel]->[Y])([Z]->[tag]->[ok])");
+    must_ref(&mut pangine, "{split} @~ ([A]->[rel]->[B])([A]->[tag]->{val})");
+    let val = pangine.reference_percept("val");
+    let split_view = pangine.answer_view(&val).expect("split view");
+    let split_poss = split_view.possibilities(&mut pangine).expect("split possibilities");
+    let mut split_pairs = split_poss[0].support()[0]
+        .alignments()
+        .iter()
+        .map(|a| (pangine.format_concept(a.question(), false), pangine.format_concept(a.case_value(), false)))
+        .collect::<Vec<_>>();
+    split_pairs.sort();
+    assert_eq!(split_pairs, vec![("[A]".to_owned(), "[X]".to_owned()), ("[A]".to_owned(), "[Z]".to_owned()), ("[B]".to_owned(), "[Y]".to_owned())]);
+}
+
 fn support_grades(pangine: &mut Pangine, projection: &str) -> Vec<Vec<CompletionGrade>> {
     let projection = must_ref(pangine, projection);
     let view = pangine.answer_view(&projection).expect("linked answer");

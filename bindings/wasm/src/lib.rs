@@ -58,11 +58,19 @@ struct PossibilityView {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct AlignmentView {
+    question: String,
+    case_value: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SupportView {
     grade: &'static str,
     distance: Option<usize>,
     weight: String,
     sources: Vec<SourceView>,
+    alignments: Vec<AlignmentView>,
 }
 
 #[derive(Serialize)]
@@ -148,7 +156,16 @@ impl SessionCore {
                         count: source.relevance().count().to_string(),
                     })
                     .collect();
-                SupportView { grade, distance, weight: support.weight().count().to_string(), sources }
+                let mut alignments = support
+                    .alignments()
+                    .iter()
+                    .map(|alignment| AlignmentView {
+                        question: self.engine.format_concept(alignment.question(), false),
+                        case_value: self.engine.format_concept(alignment.case_value(), false),
+                    })
+                    .collect::<Vec<_>>();
+                alignments.sort_by(|left, right| left.question.cmp(&right.question).then_with(|| left.case_value.cmp(&right.case_value)));
+                SupportView { grade, distance, weight: support.weight().count().to_string(), sources, alignments }
             })
             .collect();
         PossibilityView {
@@ -534,7 +551,8 @@ mod tests {
                 "grade": "generalized",
                 "distance": 1,
                 "weight": "1",
-                "sources": [{ "subject": "{trips}", "concept": "[lobby]->[north]->[left]", "count": "1" }]
+                "sources": [{ "subject": "{trips}", "concept": "[lobby]->[north]->[left]", "count": "1" }],
+                "alignments": [{ "question": "[hall]", "caseValue": "[lobby]" }]
             })
         );
         assert_eq!(view["possibilities"][1]["probabilityText"], "5/12");

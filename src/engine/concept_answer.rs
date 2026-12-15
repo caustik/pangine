@@ -11,8 +11,8 @@
 use super::{
     choice::Choice,
     completion::{CompletionAdjustment, CompletionEvidenceParts},
-    Completion, CompletionBindingOrigin, CompletionEvidence, CompletionGrade, CompletionOrderedStep, CompletionOrderedWindow, CompletionRemainder,
-    CompletionRemainderSide, CompletionResult, CompletionRoute, ConceptId, ConceptKind, Pangine, ProjectionAssignment, QuestionSource,
+    Completion, CompletionAlignment, CompletionBindingOrigin, CompletionEvidence, CompletionGrade, CompletionOrderedStep, CompletionOrderedWindow,
+    CompletionRemainder, CompletionRemainderSide, CompletionResult, CompletionRoute, ConceptId, ConceptKind, Pangine, ProjectionAssignment, QuestionSource,
 };
 use crate::Relevance;
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,8 +52,11 @@ const ADJUSTMENTS: &str = "pangine-answer-adjustments";
 const ADJUSTMENT: &str = "pangine-answer-adjustment";
 const COMPOSED: &str = "pangine-answer-composed";
 const GENERALIZED: &str = "pangine-answer-generalized";
+const ALIGNMENTS: &str = "pangine-answer-alignments";
+const ALIGNMENT: &str = "pangine-answer-alignment";
 const PARTIAL: &str = "pangine-partial-answer";
 const PARTIAL_GENERALIZED: &str = "pangine-partial-generalized";
+const PARTIAL_SKIPPED: &str = "pangine-partial-skipped";
 const LIVE_ANSWER: &str = "pangine-live-answer";
 const LIVE_PROJECTIONS: &str = "pangine-answer-live-projections";
 const LIVE_PROJECTION: &str = "pangine-answer-live-projection";
@@ -76,6 +79,7 @@ pub(super) struct ConceptAnswer {
 pub(super) struct PartialAnswer {
     pub(super) evidence: BTreeSet<CompletionEvidence>,
     pub(super) generalized: BTreeSet<Completion>,
+    pub(super) skipped_generalizations: BTreeSet<ConceptId>,
 }
 
 impl PartialAnswer {
@@ -84,6 +88,7 @@ impl PartialAnswer {
     pub(super) fn merge(mut self, mut other: Self) -> Self {
         self.evidence.append(&mut other.evidence);
         self.generalized.append(&mut other.generalized);
+        self.skipped_generalizations.append(&mut other.skipped_generalizations);
         self
     }
 
@@ -91,14 +96,26 @@ impl PartialAnswer {
         let evidence = encode_evidence_set(pangine, &self.evidence.iter().cloned().collect::<Vec<_>>());
         let generalized = self.generalized.iter().map(|row| encode_completion(pangine, row)).collect::<Vec<_>>();
         let generalized = encode_concept_set(pangine, PARTIAL_GENERALIZED, generalized);
-        tagged(pangine, PARTIAL, vec![evidence, generalized])
+        let mut fields = vec![evidence, generalized];
+        if !self.skipped_generalizations.is_empty() {
+            let skipped = encode_concept_set(pangine, PARTIAL_SKIPPED, self.skipped_generalizations.iter().cloned());
+            fields.push(skipped);
+        }
+        tagged(pangine, PARTIAL, fields)
     }
 
     pub(super) fn decode(pangine: &Pangine, concept: &ConceptId) -> Option<Self> {
-        let [evidence, generalized] = fixed_fields(pangine, concept, PARTIAL)?;
-        let evidence = decode_evidence_set(pangine, evidence)?.into_iter().collect();
-        let generalized = tagged_fields(pangine, generalized, PARTIAL_GENERALIZED)?.iter().map(|row| decode_completion(pangine, row)).collect::<Option<_>>()?;
-        Some(Self { evidence, generalized })
+        let fields = tagged_fields(pangine, concept, PARTIAL)?;
+        if fields.len() != 2 && fields.len() != 3 {
+            return None;
+        }
+        let evidence = decode_evidence_set(pangine, &fields[0])?.into_iter().collect();
+        let generalized = tagged_fields(pangine, &fields[1], PARTIAL_GENERALIZED)?.iter().map(|row| decode_completion(pangine, row)).collect::<Option<_>>()?;
+        let skipped_generalizations = match fields.get(2) {
+            Some(skipped) => tagged_fields(pangine, skipped, PARTIAL_SKIPPED)?.iter().cloned().collect(),
+            None => BTreeSet::new(),
+        };
+        Some(Self { evidence, generalized, skipped_generalizations })
     }
 }
 
@@ -330,12 +347,18 @@ fn encode_completion(pangine: &mut Pangine, completion: &Completion) -> ConceptI
             .map(|adjustment| {
                 let mut fields = vec![encode_signed(pangine, adjustment.factor.count()), encode_evidence_set(pangine, &adjustment.evidence)];
                 fields.extend(encode_grade(pangine, adjustment.grade));
+                if !adjustment.alignments.is_empty() {
+                    fields.push(encode_alignments(pangine, &adjustment.alignments));
+                }
                 tagged(pangine, ADJUSTMENT, fields)
             })
             .collect::<Vec<_>>();
         fields.push(encode_concept_set(pangine, ADJUSTMENTS, adjustments));
     }
     fields.extend(encode_grade(pangine, completion.grade()));
+    if !completion.alignments().is_empty() {
+        fields.push(encode_alignments(pangine, completion.alignments()));
+    }
     tagged(pangine, ROW, fields)
 }
 
@@ -379,12 +402,13 @@ fn decode_completion(pangine: &Pangine, concept: &ConceptId) -> Option<Completio
         None => Vec::new(),
     };
     let grade = decode_grade(pangine, &mut optional)?;
+    let alignments = decode_optional_alignments(pangine, &mut optional)?;
     if optional.next().is_some() {
         return None;
     }
     adjustments.sort();
     adjustments.dedup();
-    Some(Completion::from_parts(decode_bindings(pangine, bindings, BINDINGS)?, decode_evidence_set(pangine, evidence)?, adjustments, grade))
+    Some(Completion::from_parts(decode_bindings(pangine, bindings, BINDINGS)?, decode_evidence_set(pangine, evidence)?, adjustments, grade, alignments))
 }
 
 fn decode_adjustment(pangine: &Pangine, concept: &ConceptId) -> Option<CompletionAdjustment> {
@@ -396,10 +420,39 @@ fn decode_adjustment(pangine: &Pangine, concept: &ConceptId) -> Option<Completio
     }
     let mut optional = fields[2..].iter().peekable();
     let grade = decode_grade(pangine, &mut optional)?;
+    let alignments = decode_optional_alignments(pangine, &mut optional)?;
     if optional.next().is_some() {
         return None;
     }
-    Some(CompletionAdjustment { grade, factor, evidence: decode_evidence_set(pangine, evidence)? })
+    Some(CompletionAdjustment { grade, factor, evidence: decode_evidence_set(pangine, evidence)?, alignments })
+}
+
+fn encode_alignments(pangine: &mut Pangine, alignments: &[CompletionAlignment]) -> ConceptId {
+    let pairs =
+        alignments.iter().map(|alignment| tagged(pangine, ALIGNMENT, vec![alignment.question().clone(), alignment.case_value().clone()])).collect::<Vec<_>>();
+    encode_concept_set(pangine, ALIGNMENTS, pairs)
+}
+
+fn decode_optional_alignments<'a>(
+    pangine: &Pangine,
+    optional: &mut std::iter::Peekable<impl Iterator<Item = &'a ConceptId>>,
+) -> Option<Vec<CompletionAlignment>> {
+    let Some(field) = optional.next_if(|field| tagged_fields(pangine, field, ALIGNMENTS).is_some()) else {
+        return Some(Vec::new());
+    };
+    let mut alignments = tagged_fields(pangine, field, ALIGNMENTS)?
+        .iter()
+        .map(|pair| {
+            let [question, case_value] = fixed_fields(pangine, pair, ALIGNMENT)?;
+            Some(CompletionAlignment::new(question.clone(), case_value.clone()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if alignments.is_empty() {
+        return None;
+    }
+    alignments.sort();
+    alignments.dedup();
+    Some(alignments)
 }
 
 fn encode_evidence_set(pangine: &mut Pangine, evidence: &[CompletionEvidence]) -> ConceptId {

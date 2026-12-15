@@ -138,12 +138,19 @@ impl Pangine {
                             (subject, self.format_concept(source.concept(), false), self.format_debug_console_member(source.relevance(), source.concept()))
                         })
                         .collect::<Vec<_>>();
-                    (support.grade(), sources, support.weight().count())
+                    let mut alignments = support
+                        .alignments()
+                        .iter()
+                        .map(|alignment| (self.format_concept(alignment.question(), false), self.format_concept(alignment.case_value(), false)))
+                        .collect::<Vec<_>>();
+                    alignments.sort();
+                    alignments.dedup();
+                    (support.grade(), sources, support.weight().count(), alignments)
                 })
                 .collect::<Vec<_>>();
             support.sort();
 
-            for (grade, sources, weight) in support {
+            for (grade, sources, weight, alignments) in support {
                 let label = match grade {
                     CompletionGrade::Exact => String::new(),
                     CompletionGrade::Composed => " composed".to_owned(),
@@ -151,11 +158,15 @@ impl Pangine {
                 };
                 if let [(subject, source, _)] = sources.as_slice() {
                     lines.push(format!("      {weight:+}{label} from {subject}: {source}"));
-                    continue;
+                } else {
+                    lines.push(format!("      {weight:+}{label} from {} sources:", sources.len()));
+                    for (subject, _, member) in sources {
+                        lines.push(format!("        {subject}: {member}"));
+                    }
                 }
-                lines.push(format!("      {weight:+}{label} from {} sources:", sources.len()));
-                for (subject, _, member) in sources {
-                    lines.push(format!("        {subject}: {member}"));
+                if !alignments.is_empty() {
+                    let pairs = alignments.into_iter().map(|(question, case_value)| format!("{question}~{case_value}")).collect::<Vec<_>>().join(", ");
+                    lines.push(format!("        aligned: {pairs}"));
                 }
             }
         }
@@ -548,6 +559,7 @@ mod tests {
                 "      +1 from {games}: [x]->[_]->[o]->[c2]".to_owned(),
                 "    +1, p=1/4, 1 row: [c3]".to_owned(),
                 "      +1 at distance 1 from {games}: [x]->[_]->[_]->[c3]".to_owned(),
+                "        aligned: [o]~[_]".to_owned(),
             ])
         );
     }
@@ -572,6 +584,7 @@ mod tests {
                 "  * +2, p=7/12, 1 row: [left]".to_owned(),
                 "      +1 from {options}: [hall]->[north]->[left]".to_owned(),
                 "      +1 at distance 1 from {trips}: [lobby]->[north]->[left]".to_owned(),
+                "        aligned: [hall]~[lobby]".to_owned(),
                 "    +1, p=5/12, 1 row: [right]".to_owned(),
                 "      +1 from {options}: [hall]->[north]->[right]".to_owned(),
             ])

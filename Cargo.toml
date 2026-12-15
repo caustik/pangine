@@ -1,6 +1,6 @@
 [package]
 name = "pangine"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 authors = ["Aaron Robinson"]
 description = "An experimental language for asking questions of remembered experience, with exact and graded answers that keep their sources"

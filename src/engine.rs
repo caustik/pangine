@@ -27,7 +27,7 @@ mod transport;
 
 pub use answer::{Answer, AnswerChoice, AnswerPossibility, AnswerSource, AnswerSupport, AnswerView};
 use choice::SampleGenerator;
-pub use completion::{Completion, CompletionEvidence, CompletionGrade, CompletionRemainder, CompletionRemainderSide, CompletionResult};
+pub use completion::{Completion, CompletionAlignment, CompletionEvidence, CompletionGrade, CompletionRemainder, CompletionRemainderSide, CompletionResult};
 use completion::{CompletionBindingOrigin, CompletionOrderedStep, CompletionOrderedWindow, CompletionRoute};
 use concept_answer::{ConceptAnswer, LiveConceptAnswer};
 use concept_map::ConceptMap;
@@ -298,6 +298,8 @@ pub struct Pangine {
     next_index_prune_size: usize,
     // The seeded generator that `^~` draws from.
     sampler: SampleGenerator,
+    // Maximum alignment search steps per remembered experience during `@~`.
+    generalization_step_budget: usize,
     // The partition engines that hold remembered experience, when divided.
     partitions: Option<Box<partition::Partitions>>,
     #[cfg(test)]
@@ -323,6 +325,7 @@ impl Default for Pangine {
             composite_lookup: CompositeLookup::new(),
             next_index_prune_size: 2,
             sampler: SampleGenerator::default(),
+            generalization_step_budget: Self::DEFAULT_GENERALIZATION_STEP_BUDGET,
             partitions: None,
             #[cfg(test)]
             question_source_visits: 0,
@@ -332,9 +335,31 @@ impl Default for Pangine {
 
 // Construction and direct composition.
 impl Pangine {
+    /// Default maximum alignment search steps per remembered experience for
+    /// generalized `@~` matching.
+    pub const DEFAULT_GENERALIZATION_STEP_BUDGET: usize = 65_536;
+
     /// Creates an empty engine containing only the global percept.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the maximum alignment search steps allowed per remembered
+    /// experience during generalized `@~` matching.
+    pub fn generalization_step_budget(&self) -> usize {
+        self.generalization_step_budget
+    }
+
+    /// Sets the maximum alignment search steps allowed per remembered
+    /// experience during generalized `@~` matching.
+    ///
+    /// An experience whose alignment search exceeds this budget is skipped
+    /// rather than emitting an unproven distance or exhausting memory. When
+    /// experience is divided among partitions, every partition adopts the new
+    /// budget.
+    pub fn set_generalization_step_budget(&mut self, budget: usize) {
+        self.generalization_step_budget = budget;
+        self.set_partitions_generalization_budget(budget);
     }
 
     /// Returns the number of live ordinary concepts currently interned by this engine.

@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub(super) struct Partitions {
     hosts: Vec<Host>,
     threads: bool,
+    generalization_step_budget: usize,
     // Percepts whose remembered experience lives in the partitions.
     memories: BTreeSet<ConceptId>,
 }
@@ -35,6 +36,8 @@ enum Request {
     Remember { memory: String, experiences: ConceptGraph, counts: Vec<i64> },
     /// Empties a memory. It has no reply.
     Forget { memory: String },
+    /// Sets the per-experience alignment search budget for `@~`. It has no reply.
+    SetGeneralizationBudget { budget: usize },
     /// Answers a question over memories as a partial answer.
     Answer { memories: Arc<Vec<String>>, question: Arc<ConceptGraph>, graded: bool },
     /// Returns a memory's experiences and their counts.
@@ -50,8 +53,13 @@ enum Reply {
 }
 
 impl Partitions {
-    fn new(count: usize, threads: bool) -> Self {
-        Self { hosts: (0..count).map(|_| Host::new(threads)).collect(), threads, memories: BTreeSet::new() }
+    fn new(count: usize, threads: bool, generalization_step_budget: usize) -> Self {
+        Self {
+            hosts: (0..count).map(|_| Host::new(threads, generalization_step_budget)).collect(),
+            threads,
+            generalization_step_budget,
+            memories: BTreeSet::new(),
+        }
     }
 
     fn len(&self) -> usize {
@@ -92,14 +100,16 @@ impl Partitions {
 }
 
 impl Host {
-    fn new(threads: bool) -> Self {
+    fn new(threads: bool, generalization_step_budget: usize) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         if threads {
-            return Self::Worker(worker::Worker::spawn());
+            return Self::Worker(worker::Worker::spawn(generalization_step_budget));
         }
         #[cfg(target_arch = "wasm32")]
         let _ = threads;
-        Self::InThread(Box::new(Pangine::new()))
+        let mut engine = Pangine::new();
+        engine.set_generalization_step_budget(generalization_step_budget);
+        Self::InThread(Box::new(engine))
     }
 }
 
@@ -116,6 +126,10 @@ fn serve(engine: &mut Pangine, request: Request) -> Option<Reply> {
         Request::Forget { memory } => {
             let memory = engine.reference_percept(&memory);
             engine.set_percept_subconcepts(&memory, ConceptMap::new());
+            None
+        }
+        Request::SetGeneralizationBudget { budget } => {
+            engine.set_generalization_step_budget(budget);
             None
         }
         Request::Answer { memories, question, graded } => {
@@ -196,7 +210,7 @@ impl Pangine {
             return false;
         }
 
-        partitions.hosts[index] = Host::new(partitions.threads);
+        partitions.hosts[index] = Host::new(partitions.threads, partitions.generalization_step_budget);
         for memory in partitions.memories.clone() {
             let Some(name) = percept_name(&memory).map(str::to_owned) else {
                 continue;
@@ -232,7 +246,7 @@ impl Pangine {
             return true;
         }
 
-        let mut partitions = Partitions::new(count, threads);
+        let mut partitions = Partitions::new(count, threads, self.generalization_step_budget);
         for memory in self.remembered_memories() {
             let members = self.percept_subconcepts.get(&memory.index()).cloned().unwrap_or_default();
             self.route_experiences(&mut partitions, &memory, members.iter().map(|(experience, count)| (experience.clone(), *count)));
@@ -256,6 +270,17 @@ impl Pangine {
             self.route_experiences(&mut partitions, memory, [(experience.clone(), Relevance::DEFAULT)]);
         }
         self.partitions = Some(partitions);
+    }
+
+    /// Propagates an updated generalization step budget to every partition.
+    pub(super) fn set_partitions_generalization_budget(&mut self, budget: usize) {
+        let Some(partitions) = self.partitions.as_mut() else {
+            return;
+        };
+        partitions.generalization_step_budget = budget;
+        for index in 0..partitions.len() {
+            partitions.tell(index, Request::SetGeneralizationBudget { budget });
+        }
     }
 
     /// Takes a replaced memory out of the partitions.
@@ -379,13 +404,14 @@ mod worker {
     }
 
     impl Worker {
-        pub(super) fn spawn() -> Self {
+        pub(super) fn spawn(generalization_step_budget: usize) -> Self {
             let (requests, incoming) = channel::<Request>();
             let (outgoing, replies) = channel::<Reply>();
             let thread = std::thread::Builder::new()
                 .name("pangine-partition".to_owned())
                 .spawn(move || {
                     let mut engine = Pangine::new();
+                    engine.set_generalization_step_budget(generalization_step_budget);
                     for request in incoming {
                         if let Some(reply) = serve(&mut engine, request) {
                             if outgoing.send(reply).is_err() {

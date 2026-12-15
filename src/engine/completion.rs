@@ -292,6 +292,12 @@ impl CompletionEvidence {
         self.source.source_route_products.iter()
     }
 
+    pub(super) fn with_source_route_products(&self, source_route_products: BTreeSet<CompletionRoute>) -> Self {
+        let mut updated = self.clone();
+        Rc::make_mut(&mut updated.source).source_route_products = source_route_products;
+        updated
+    }
+
     /// Iterates over the alternative coefficient-ancestor routes that reached
     /// this canonical matched source view.
     ///
@@ -354,16 +360,44 @@ impl CompletionEvidence {
     }
 }
 
+/// One question-to-case name correspondence found during generalized matching.
+///
+/// Only differing pairs (`question != case_value`) are recorded. When a
+/// repeated question name splits across multiple case values, each distinct
+/// pair appears.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CompletionAlignment {
+    question: ConceptId,
+    case_value: ConceptId,
+}
+
+impl CompletionAlignment {
+    pub(super) fn new(question: ConceptId, case_value: ConceptId) -> Self {
+        Self { question, case_value }
+    }
+
+    /// Returns the question name that was aligned.
+    pub fn question(&self) -> &ConceptId {
+        &self.question
+    }
+
+    /// Returns the remembered-case value that matched it.
+    pub fn case_value(&self) -> &ConceptId {
+        &self.case_value
+    }
+}
+
 /// Evidence imported into a completion by answer adjustment.
 ///
 /// It keeps one complete derivation of a matching row from another answer,
-/// the grade that derivation was proven at, and the signed factor that the
-/// adjustment applied to it.
+/// the grade that derivation was proven at, any generalized name alignments,
+/// and the signed factor that the adjustment applied to it.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct CompletionAdjustment {
     pub(super) grade: CompletionGrade,
     pub(super) factor: Relevance,
     pub(super) evidence: Vec<CompletionEvidence>,
+    pub(super) alignments: Vec<CompletionAlignment>,
 }
 
 /// How closely a completion answers the question as asked.
@@ -408,6 +442,7 @@ pub struct Completion {
     evidence: Vec<CompletionEvidence>,
     adjustments: Vec<CompletionAdjustment>,
     grade: CompletionGrade,
+    alignments: Vec<CompletionAlignment>,
 }
 
 impl Completion {
@@ -416,8 +451,11 @@ impl Completion {
         evidence: Vec<CompletionEvidence>,
         adjustments: Vec<CompletionAdjustment>,
         grade: CompletionGrade,
+        mut alignments: Vec<CompletionAlignment>,
     ) -> Self {
-        Self { assignment, evidence, adjustments, grade }
+        alignments.sort();
+        alignments.dedup();
+        Self { assignment, evidence, adjustments, grade, alignments }
     }
 
     /// Returns the value assigned to `percept` in this completion.
@@ -444,6 +482,13 @@ impl Completion {
         self.grade
     }
 
+    /// Returns the differing question-to-case name correspondences found when
+    /// this completion was generalized, or an empty slice for exact and
+    /// composed rows.
+    pub fn alignments(&self) -> &[CompletionAlignment] {
+        &self.alignments
+    }
+
     /// Returns the derivations imported by answer adjustment.
     pub(super) fn adjustments(&self) -> &[CompletionAdjustment] {
         &self.adjustments
@@ -452,9 +497,10 @@ impl Completion {
     /// Iterates over this completion's derivations with their grades: its own
     /// proof at the row's grade with the default factor, then every imported
     /// adjustment at the grade it was proven at with its signed factor.
-    pub(super) fn derivations(&self) -> impl Iterator<Item = (CompletionGrade, Relevance, &[CompletionEvidence])> {
-        std::iter::once((self.grade, Relevance::DEFAULT, self.evidence.as_slice()))
-            .chain(self.adjustments.iter().map(|adjustment| (adjustment.grade, adjustment.factor, adjustment.evidence.as_slice())))
+    pub(super) fn derivations(&self) -> impl Iterator<Item = (CompletionGrade, Relevance, &[CompletionEvidence], &[CompletionAlignment])> {
+        std::iter::once((self.grade, Relevance::DEFAULT, self.evidence.as_slice(), self.alignments.as_slice())).chain(
+            self.adjustments.iter().map(|adjustment| (adjustment.grade, adjustment.factor, adjustment.evidence.as_slice(), adjustment.alignments.as_slice())),
+        )
     }
 
     /// Returns whether the row and every derivation imported into it are exact.
@@ -468,11 +514,12 @@ impl Completion {
 pub struct CompletionResult {
     question: ConceptId,
     pub(super) completions: Vec<Completion>,
+    skipped_generalizations: Vec<ConceptId>,
 }
 
 impl CompletionResult {
     pub(super) fn from_parts(question: ConceptId, completions: Vec<Completion>) -> Self {
-        Self { question, completions }
+        Self { question, completions, skipped_generalizations: Vec::new() }
     }
 
     /// Returns the structural question supplied to the evaluator.
@@ -483,6 +530,18 @@ impl CompletionResult {
     /// Returns every proof-bearing correlated grounding in canonical order.
     pub fn completions(&self) -> &[Completion] {
         &self.completions
+    }
+
+    /// Returns whether any remembered experience exceeded the per-experience
+    /// alignment search step budget during generalized matching.
+    pub fn generalization_budget_exceeded(&self) -> bool {
+        !self.skipped_generalizations.is_empty()
+    }
+
+    /// Returns the remembered experience Concepts whose generalized alignment
+    /// search exceeded the per-experience step budget and were skipped.
+    pub fn skipped_generalizations(&self) -> &[ConceptId] {
+        &self.skipped_generalizations
     }
 
     fn add_completions(&mut self, completions: Vec<Completion>) {
@@ -616,8 +675,13 @@ impl Pangine {
         for clause in &clauses {
             evidence.extend(self.clause_evidence(clause, &question_snapshot, &shared_percepts));
         }
-        let generalized = if graded { self.generalized_completions(question, snapshot)?.into_iter().collect() } else { BTreeSet::new() };
-        Some(PartialAnswer { evidence, generalized })
+        let (generalized, skipped_generalizations) = if graded {
+            let result = self.generalized_completions(question, snapshot)?;
+            (result.completions.into_iter().collect(), result.skipped_sources)
+        } else {
+            (BTreeSet::new(), BTreeSet::new())
+        };
+        Some(PartialAnswer { evidence, generalized, skipped_generalizations })
     }
 
     /// Reduces partial answers from every partition to the result that one
@@ -640,12 +704,14 @@ impl Pangine {
         let mut result = self.graded_result(question, products, graded);
         if graded {
             result.add_completions(merged.generalized.into_iter().collect());
+            result.skipped_generalizations = merged.skipped_generalizations.into_iter().collect();
         }
         Some(result)
     }
 
     /// Completes a question over one snapshot of source views, matching each
     /// clause only while rows remain.
+    #[cfg(test)]
     pub(super) fn complete_question_snapshot(&mut self, question: &ConceptId, snapshot: &super::QuestionSnapshot, graded: bool) -> CompletionResult {
         let clauses = question_clauses(question);
         let shared_percepts = self.shared_clause_percepts(&clauses);
@@ -654,7 +720,7 @@ impl Pangine {
     }
 
     // Matches one clause against every source view in a snapshot.
-    fn clause_evidence(
+    pub(super) fn clause_evidence(
         &mut self,
         clause: &ConceptId,
         snapshot: &super::QuestionSnapshot,
@@ -704,7 +770,7 @@ impl Pangine {
                 }
             })
             .collect();
-        CompletionResult { question: question.clone(), completions }
+        CompletionResult { question: question.clone(), completions, skipped_generalizations: Vec::new() }
     }
 
     /// Joins compatible rows of two answers.
@@ -735,8 +801,8 @@ impl Pangine {
                     continue;
                 };
                 let mut adjustments = BTreeSet::new();
-                for (left_index, (left_grade, left_factor, left_evidence)) in left_completion.derivations().enumerate() {
-                    for (right_index, (right_grade, right_factor, right_evidence)) in right_completion.derivations().enumerate() {
+                for (left_index, (left_grade, left_factor, left_evidence, left_alignments)) in left_completion.derivations().enumerate() {
+                    for (right_index, (right_grade, right_factor, right_evidence, right_alignments)) in right_completion.derivations().enumerate() {
                         if left_index == 0 && right_index == 0 {
                             continue;
                         }
@@ -744,14 +810,16 @@ impl Pangine {
                             continue;
                         };
                         let grade = left_grade.joined(right_grade);
-                        adjustments.insert(CompletionAdjustment { grade, factor: left_factor.checked_mul(right_factor)?, evidence });
+                        let alignments = merged_alignments(left_alignments, right_alignments);
+                        adjustments.insert(CompletionAdjustment { grade, factor: left_factor.checked_mul(right_factor)?, evidence, alignments });
                     }
                 }
                 let grade = left_completion.grade.joined(right_completion.grade);
-                completions.insert(Completion { assignment, evidence, adjustments: adjustments.into_iter().collect(), grade });
+                let alignments = merged_alignments(&left_completion.alignments, &right_completion.alignments);
+                completions.insert(Completion { assignment, evidence, adjustments: adjustments.into_iter().collect(), grade, alignments });
             }
         }
-        Some(CompletionResult { question: question.clone(), completions: completions.into_iter().collect() })
+        Some(CompletionResult { question: question.clone(), completions: completions.into_iter().collect(), skipped_generalizations: Vec::new() })
     }
 
     /// Imports every derivation of each matching adjustment row into the
@@ -790,8 +858,13 @@ impl Pangine {
             let mut adjusted = target_completion.clone();
 
             for (_, adjustment_completion) in adjustment_candidates.iter().filter(|(candidate, _)| *candidate == target_candidate) {
-                for (grade, derivation_factor, evidence) in adjustment_completion.derivations() {
-                    adjusted.adjustments.push(CompletionAdjustment { grade, factor: factor.checked_mul(derivation_factor)?, evidence: evidence.to_vec() });
+                for (grade, derivation_factor, evidence, alignments) in adjustment_completion.derivations() {
+                    adjusted.adjustments.push(CompletionAdjustment {
+                        grade,
+                        factor: factor.checked_mul(derivation_factor)?,
+                        evidence: evidence.to_vec(),
+                        alignments: alignments.to_vec(),
+                    });
                 }
             }
 
@@ -800,10 +873,10 @@ impl Pangine {
             completions.insert(adjusted);
         }
 
-        Some(CompletionResult { question: target.question.clone(), completions: completions.into_iter().collect() })
+        Some(CompletionResult { question: target.question.clone(), completions: completions.into_iter().collect(), skipped_generalizations: Vec::new() })
     }
 
-    fn shared_clause_percepts(&self, clauses: &[ConceptId]) -> BTreeSet<ConceptId> {
+    pub(super) fn shared_clause_percepts(&self, clauses: &[ConceptId]) -> BTreeSet<ConceptId> {
         let mut counts = BTreeMap::new();
         for clause in clauses {
             let mut percepts = BTreeSet::new();
@@ -847,7 +920,7 @@ impl Pangine {
         for completion in &result.completions {
             let candidate = value(self, completion)?;
             let candidate_support = support.entry(candidate).or_default();
-            for (grade, factor, evidence) in completion.derivations() {
+            for (grade, factor, evidence, _) in completion.derivations() {
                 let sources = evidence.iter().map(|fragment| fragment.question_source().clone()).collect::<BTreeSet<_>>();
                 if !weighed.insert((&completion.assignment, grade, factor, sources.clone())) {
                     continue;
@@ -858,6 +931,27 @@ impl Pangine {
             }
         }
         Some(support)
+    }
+
+    /// Collects the generalized name alignments behind every projected
+    /// derivation key without altering weights or source deduplication.
+    pub(super) fn completion_projection_alignments(
+        &mut self,
+        result: &CompletionResult,
+        template: &ConceptId,
+    ) -> Option<BTreeMap<(ConceptId, DerivationKey), Vec<CompletionAlignment>>> {
+        let mut grouped = BTreeMap::<(ConceptId, DerivationKey), BTreeSet<CompletionAlignment>>::new();
+        for completion in &result.completions {
+            let candidate = self.instantiate_completion_inner(template, &completion.assignment)?;
+            for (grade, factor, evidence, alignments) in completion.derivations() {
+                if alignments.is_empty() {
+                    continue;
+                }
+                let sources = evidence.iter().map(|fragment| fragment.question_source().clone()).collect::<BTreeSet<_>>();
+                grouped.entry((candidate.clone(), (grade, factor, sources))).or_default().extend(alignments.iter().cloned());
+            }
+        }
+        Some(grouped.into_iter().map(|(key, alignments)| (key, alignments.into_iter().collect())).collect())
     }
 
     /// Reads each projected value's probability. An exact answer reads plain
@@ -1138,6 +1232,14 @@ pub(super) fn projection_strength(derivations: &BTreeMap<DerivationKey, Relevanc
     derivations.values().try_fold(Relevance::EMPTY, |strength, weight| strength.checked_add(*weight))
 }
 
+fn merged_alignments(left: &[CompletionAlignment], right: &[CompletionAlignment]) -> Vec<CompletionAlignment> {
+    let mut alignments = left.to_vec();
+    alignments.extend(right.iter().cloned());
+    alignments.sort();
+    alignments.dedup();
+    alignments
+}
+
 fn active_completion_assignment(completion: &Completion, outputs: &BTreeSet<ConceptId>) -> ProjectionAssignment {
     completion.assignment.iter().filter(|(percept, _)| outputs.contains(*percept)).map(|(percept, value)| (percept.clone(), value.clone())).collect()
 }
@@ -1184,8 +1286,13 @@ fn refresh_completion_evidence_routes(evidence: &mut [CompletionEvidence], activ
 // Joins the clauses in question order, asking for each clause's evidence only
 // while rows remain.
 fn join_clauses(clauses: &[ConceptId], mut clause_evidence: impl FnMut(&ConceptId) -> BTreeSet<CompletionEvidence>) -> BTreeSet<Completion> {
-    let mut products =
-        BTreeSet::from([Completion { assignment: ProjectionAssignment::new(), evidence: Vec::new(), adjustments: Vec::new(), grade: CompletionGrade::Exact }]);
+    let mut products = BTreeSet::from([Completion {
+        assignment: ProjectionAssignment::new(),
+        evidence: Vec::new(),
+        adjustments: Vec::new(),
+        grade: CompletionGrade::Exact,
+        alignments: Vec::new(),
+    }]);
     for clause in clauses {
         products = join_clause_evidence(products, &clause_evidence(clause));
         if products.is_empty() {
@@ -1224,13 +1331,13 @@ fn join_clause_evidence(products: BTreeSet<Completion>, clause_evidence: &BTreeS
             let mut evidence = evidence.clone();
             Rc::make_mut(&mut evidence.source).source_route_products = source_route_products;
             joined_evidence.push(evidence);
-            next.insert(Completion { assignment, evidence: joined_evidence, adjustments: Vec::new(), grade: CompletionGrade::Exact });
+            next.insert(Completion { assignment, evidence: joined_evidence, adjustments: Vec::new(), grade: CompletionGrade::Exact, alignments: Vec::new() });
         }
     }
     next
 }
 
-fn question_clauses(question: &ConceptId) -> Vec<ConceptId> {
+pub(super) fn question_clauses(question: &ConceptId) -> Vec<ConceptId> {
     if matches!(question.0.kind, ConceptKind::Unordered)
         && question.0.subconcepts.len() > 1
         && question.0.subconcepts.values().all(|relevance| *relevance == Relevance::DEFAULT)
@@ -1307,7 +1414,7 @@ fn completion_sources_connect_clause_groups(completion: &Completion, group_by_cl
     connected_groups.len() == group_count
 }
 
-fn join_source_route_relations(left: &BTreeSet<CompletionRoute>, right: &BTreeSet<CompletionRoute>) -> BTreeSet<CompletionRoute> {
+pub(super) fn join_source_route_relations(left: &BTreeSet<CompletionRoute>, right: &BTreeSet<CompletionRoute>) -> BTreeSet<CompletionRoute> {
     let mut products = BTreeSet::new();
     for left in left {
         for right in right {
