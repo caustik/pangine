@@ -18,6 +18,9 @@ pub(super) struct ConceptGraph {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ConceptNode {
     Named(String),
+    Entity(String),
+    EntityVar(String),
+    VocabVar(String),
     Percept(String),
     Ordered(Vec<usize>),
     Unordered(Vec<(usize, i64)>),
@@ -70,6 +73,9 @@ impl Pangine {
 
                 let node = match &pending_concept.0.kind {
                     ConceptKind::Named(name) => ConceptNode::Named(name.clone()),
+                    ConceptKind::Entity(name) => ConceptNode::Entity(name.clone()),
+                    ConceptKind::EntityVar(name) => ConceptNode::EntityVar(name.clone()),
+                    ConceptKind::VocabVar(name) => ConceptNode::VocabVar(name.clone()),
                     ConceptKind::Percept { name } => ConceptNode::Percept(name.clone()),
                     ConceptKind::Ordered { components } => ConceptNode::Ordered(components.iter().map(|component| indexes[component]).collect()),
                     ConceptKind::Unordered => {
@@ -98,6 +104,9 @@ impl Pangine {
         for node in &graph.nodes {
             let concept = match node {
                 ConceptNode::Named(name) => self.reference_name(name),
+                ConceptNode::Entity(name) => self.reference_entity(name),
+                ConceptNode::EntityVar(name) => self.reference_entity_var(name),
+                ConceptNode::VocabVar(name) => self.reference_vocab_var(name),
                 ConceptNode::Percept(name) => self.reference_percept(name),
                 ConceptNode::Ordered(components) => {
                     let components = components.iter().map(|index| imported.get(*index).cloned()).collect::<Option<Vec<_>>>()?;
@@ -132,6 +141,10 @@ mod tests {
         let mut source = Pangine::new();
         for text in [
             "[cat]",
+            "<Tom>",
+            "<?e1>",
+            "[?r1]",
+            r#"<"a>b">"#,
             "{memory}",
             "{*}",
             r#"["C:\\Library\\Track 01.wav"]"#,
@@ -140,6 +153,7 @@ mod tests {
             "!([a]->[b])",
             "[a]->([b][c])->x2([d]->[e])",
             "([a]->[a])([b]->{x})",
+            "(<Tom>->[parent]-><Joe>)(<?e1>->[?r1]->{out})",
         ] {
             let concept = must_ref(&mut source, text);
             let graph = source.export_graph(&concept).expect("owned Concept");

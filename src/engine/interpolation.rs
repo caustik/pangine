@@ -138,6 +138,59 @@ impl std::fmt::Display for Probability {
 /// Otherwise every value is computed in fixed point instead, rounding down at
 /// each step.
 pub(super) fn interpolated_probabilities<K: Ord + Clone>(support: &CompletionSupport<K>) -> Option<BTreeMap<K, Probability>> {
+    let levels = cumulative_levels(support)?;
+    if levels.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    let probabilities = exact_interpolation(&levels).or_else(|| fixed_interpolation(&levels))?;
+    Some(probabilities.into_iter().map(|(value, probability)| (value.clone(), probability)).collect())
+}
+
+/// Reads each seen value's open-world probability together with an explicit
+/// Good-Turing novelty probability (`min(1/2, n1 / N)` at the coarsest level,
+/// propagated upward through every finer Witten-Bell level).
+///
+/// When no outcome at the coarsest level has count `1` (`n1 == 0`), the
+/// novelty probability is exact `0` and every seen probability matches
+/// [`interpolated_probabilities`] identically.
+pub(super) fn interpolated_open_world<K: Ord + Clone>(support: &CompletionSupport<K>) -> Option<(BTreeMap<K, Probability>, Probability)> {
+    let levels = cumulative_levels(support)?;
+    if levels.is_empty() {
+        return Some((BTreeMap::new(), Probability::ZERO));
+    }
+    let most_general = levels.last()?;
+    let total = level_total(most_general)?;
+    let n1 = i128::try_from(most_general.values().filter(|&&count| count == 1).count()).ok()?;
+    if n1 == 0 {
+        let probabilities = exact_interpolation(&levels).or_else(|| fixed_interpolation(&levels))?;
+        return Some((probabilities.into_iter().map(|(value, probability)| (value.clone(), probability)).collect(), Probability::ZERO));
+    }
+
+    let (novel_num, novel_den, keep_num, keep_den) =
+        if n1.checked_mul(2).is_some_and(|twice| twice <= total) { (n1, total, total - n1, total) } else { (1, 2, 1, 2) };
+    let (probabilities, novel) = exact_open_world_interpolation(&levels, novel_num, novel_den, keep_num, keep_den)
+        .or_else(|| fixed_open_world_interpolation(&levels, novel_num, novel_den, keep_num, keep_den))?;
+    Some((probabilities.into_iter().map(|(value, probability)| (value.clone(), probability)).collect(), novel))
+}
+
+/// One cumulative level in explicit-scope Kneser-Ney continuation interpolation.
+pub(super) enum ContinuationLevel<K> {
+    /// Raw positive evidence counts (used for same-context literal matches or global backoff).
+    Raw(BTreeMap<K, i128>),
+    /// Per-context positive evidence maps, each normalized to total continuation weight `1`.
+    Normalized(Vec<BTreeMap<K, i128>>),
+}
+
+/// Interpolates probabilities across a hierarchy of raw same-context levels
+/// and context-normalized cross-context levels using Witten-Bell backoff.
+pub(super) fn interpolated_continuation<K: Ord + Clone>(levels: &[ContinuationLevel<K>]) -> Option<BTreeMap<K, Probability>> {
+    if levels.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    exact_continuation_interpolation(levels).or_else(|| fixed_continuation_interpolation(levels))
+}
+
+fn cumulative_levels<K: Ord>(support: &CompletionSupport<K>) -> Option<Vec<BTreeMap<&K, i128>>> {
     let grades = support.values().flat_map(|derivations| derivations.keys().map(|(grade, _, _)| *grade)).collect::<BTreeSet<_>>();
     let mut levels: Vec<BTreeMap<&K, i128>> = Vec::new();
     for grade in grades {
@@ -155,12 +208,211 @@ pub(super) fn interpolated_probabilities<K: Ord + Clone>(support: &CompletionSup
             levels.push(level);
         }
     }
+    Some(levels)
+}
 
-    if levels.is_empty() {
-        return Some(BTreeMap::new());
+fn exact_open_world_interpolation<'a, K: Ord>(
+    levels: &[BTreeMap<&'a K, i128>],
+    novel_num: i128,
+    novel_den: i128,
+    keep_num: i128,
+    keep_den: i128,
+) -> Option<(BTreeMap<&'a K, Probability>, Probability)> {
+    let (most_general, specific) = levels.split_last()?;
+    let total = level_total(most_general)?;
+    let base_den = total.checked_mul(keep_den)?;
+    let mut probabilities = most_general
+        .iter()
+        .map(|(value, evidence)| Some((*value, Probability::new(evidence.checked_mul(keep_num)?, base_den)?)))
+        .collect::<Option<BTreeMap<_, _>>>()?;
+    let mut novel = Probability::new(novel_num, novel_den)?;
+
+    for level in specific.iter().rev() {
+        let total = level_total(level)?;
+        let kinds = i128::try_from(level.len()).ok()?;
+        let mixed = total.checked_add(kinds)?;
+        let values = probabilities.keys().chain(level.keys()).copied().collect::<BTreeSet<_>>();
+        probabilities = values
+            .into_iter()
+            .map(|value| {
+                let (next_numerator, next_denominator) = probabilities.get(value).copied().unwrap_or(Probability::ZERO).fraction()?;
+                let own = level.get(value).copied().unwrap_or(0);
+                let numerator = own.checked_mul(next_denominator)?.checked_add(kinds.checked_mul(next_numerator)?)?;
+                Some((value, Probability::new(numerator, next_denominator.checked_mul(mixed)?)?))
+            })
+            .collect::<Option<_>>()?;
+        let (novel_numerator, novel_denominator) = novel.fraction()?;
+        novel = Probability::new(kinds.checked_mul(novel_numerator)?, novel_denominator.checked_mul(mixed)?)?;
     }
-    let probabilities = exact_interpolation(&levels).or_else(|| fixed_interpolation(&levels))?;
-    Some(probabilities.into_iter().map(|(value, probability)| (value.clone(), probability)).collect())
+    Some((probabilities, novel))
+}
+
+fn fixed_open_world_interpolation<'a, K: Ord>(
+    levels: &[BTreeMap<&'a K, i128>],
+    novel_num: i128,
+    novel_den: i128,
+    keep_num: i128,
+    keep_den: i128,
+) -> Option<(BTreeMap<&'a K, Probability>, Probability)> {
+    let (most_general, specific) = levels.split_last()?;
+    let total = u128::try_from(level_total(most_general)?).ok()?;
+    let keep_num = u128::try_from(keep_num).ok()?;
+    let keep_den = u128::try_from(keep_den).ok()?;
+    let base_den = total.checked_mul(keep_den)?;
+    let mut probabilities = most_general
+        .iter()
+        .map(|(value, evidence)| Some((*value, scaled_down(u128::try_from(*evidence).ok()?.checked_mul(keep_num)?, base_den))))
+        .collect::<Option<BTreeMap<_, _>>>()?;
+    let mut novel = scaled_down(u128::try_from(novel_num).ok()?, u128::try_from(novel_den).ok()?);
+
+    for level in specific.iter().rev() {
+        let total = u128::try_from(level_total(level)?).ok()?;
+        let kinds = u128::try_from(level.len()).ok()?;
+        let mixed = total.checked_add(kinds)?;
+        let values = probabilities.keys().chain(level.keys()).copied().collect::<BTreeSet<_>>();
+        probabilities = values
+            .into_iter()
+            .map(|value| {
+                let next = probabilities.get(value).copied().unwrap_or(0);
+                let own = u128::try_from(level.get(value).copied().unwrap_or(0)).ok()?;
+                let numerator = own.checked_mul(FIXED_ONE)?.checked_add(kinds.checked_mul(next)?)?;
+                Some((value, numerator / mixed))
+            })
+            .collect::<Option<_>>()?;
+        novel = kinds.checked_mul(novel)? / mixed;
+    }
+    Some((probabilities.into_iter().map(|(value, fixed)| (value, Probability::fixed_point(fixed))).collect(), Probability::fixed_point(novel)))
+}
+
+// Converts one continuation level into exact scaled integer counts `(scaled_counts, unit_scale)`
+// where one effective observation (or one normalized context) equals `unit_scale`.
+fn exact_scaled_continuation_level<K: Ord + Clone>(level: &ContinuationLevel<K>) -> Option<(BTreeMap<K, i128>, i128)> {
+    match level {
+        ContinuationLevel::Raw(counts) => {
+            let filtered: BTreeMap<K, i128> = counts.iter().filter(|&(_, &c)| c > 0).map(|(k, &c)| (k.clone(), c)).collect();
+            (!filtered.is_empty()).then_some((filtered, 1))
+        }
+        ContinuationLevel::Normalized(contexts) => {
+            let mut totals = Vec::with_capacity(contexts.len());
+            let mut common = 1_i128;
+            for context in contexts {
+                let total = context.values().filter(|&&c| c > 0).try_fold(0_i128, |acc, &c| acc.checked_add(c))?;
+                if total <= 0 {
+                    continue;
+                }
+                let divisor = greatest_common_divisor(common, total);
+                common = (common / divisor).checked_mul(total)?;
+                totals.push((context, total));
+            }
+            if totals.is_empty() {
+                return None;
+            }
+            let mut pooled = BTreeMap::<K, i128>::new();
+            for (context, total) in totals {
+                let scale = common / total;
+                for (value, &count) in context {
+                    if count > 0 {
+                        let entry = pooled.entry(value.clone()).or_insert(0);
+                        *entry = entry.checked_add(count.checked_mul(scale)?)?;
+                    }
+                }
+            }
+            Some((pooled, common))
+        }
+    }
+}
+
+fn exact_continuation_interpolation<K: Ord + Clone>(levels: &[ContinuationLevel<K>]) -> Option<BTreeMap<K, Probability>> {
+    let scaled: Vec<(BTreeMap<K, i128>, i128)> = levels.iter().map(exact_scaled_continuation_level).collect::<Option<Vec<_>>>()?;
+    let ((most_general, _), specific) = scaled.split_last()?;
+    let total = most_general.values().try_fold(0_i128, |acc, &v| acc.checked_add(v))?;
+    if total <= 0 {
+        return None;
+    }
+    let mut probabilities =
+        most_general.iter().map(|(value, &weight)| Some((value.clone(), Probability::new(weight, total)?))).collect::<Option<BTreeMap<_, _>>>()?;
+
+    for (level, unit_scale) in specific.iter().rev() {
+        let total = level.values().try_fold(0_i128, |acc, &v| acc.checked_add(v))?;
+        let kinds = i128::try_from(level.len()).ok()?.checked_mul(*unit_scale)?;
+        let mixed = total.checked_add(kinds)?;
+        let values = probabilities.keys().chain(level.keys()).cloned().collect::<BTreeSet<_>>();
+        probabilities = values
+            .into_iter()
+            .map(|value| {
+                let (next_numerator, next_denominator) = probabilities.get(&value).copied().unwrap_or(Probability::ZERO).fraction()?;
+                let own = level.get(&value).copied().unwrap_or(0);
+                let numerator = own.checked_mul(next_denominator)?.checked_add(kinds.checked_mul(next_numerator)?)?;
+                Some((value, Probability::new(numerator, next_denominator.checked_mul(mixed)?)?))
+            })
+            .collect::<Option<_>>()?;
+    }
+    Some(probabilities)
+}
+
+// Fixed-point fallback (units of 2^-32 per observation/context, keeping 128-bit
+// headroom when pooling many contexts with large distinct denominators).
+const CONTINUATION_UNIT: u128 = 1 << 32;
+
+fn fixed_scaled_continuation_level<K: Ord + Clone>(level: &ContinuationLevel<K>) -> Option<(BTreeMap<K, u128>, u128)> {
+    match level {
+        ContinuationLevel::Raw(counts) => {
+            let mut pooled = BTreeMap::new();
+            for (value, &count) in counts {
+                if count > 0 {
+                    pooled.insert(value.clone(), u128::try_from(count).ok()?.checked_mul(CONTINUATION_UNIT)?);
+                }
+            }
+            (!pooled.is_empty()).then_some((pooled, CONTINUATION_UNIT))
+        }
+        ContinuationLevel::Normalized(contexts) => {
+            let mut pooled = BTreeMap::<K, u128>::new();
+            let mut active_contexts = 0_usize;
+            for context in contexts {
+                let total = context.values().filter(|&&c| c > 0).try_fold(0_u128, |acc, &c| acc.checked_add(u128::try_from(c).ok()?))?;
+                if total == 0 {
+                    continue;
+                }
+                active_contexts += 1;
+                for (value, &count) in context {
+                    if count > 0 {
+                        let share = u128::try_from(count).ok()?.checked_mul(CONTINUATION_UNIT)? / total;
+                        let entry = pooled.entry(value.clone()).or_insert(0);
+                        *entry = entry.checked_add(share)?;
+                    }
+                }
+            }
+            (active_contexts > 0 && !pooled.is_empty()).then_some((pooled, CONTINUATION_UNIT))
+        }
+    }
+}
+
+fn fixed_continuation_interpolation<K: Ord + Clone>(levels: &[ContinuationLevel<K>]) -> Option<BTreeMap<K, Probability>> {
+    let scaled: Vec<(BTreeMap<K, u128>, u128)> = levels.iter().map(fixed_scaled_continuation_level).collect::<Option<Vec<_>>>()?;
+    let ((most_general, _), specific) = scaled.split_last()?;
+    let total = most_general.values().try_fold(0_u128, |acc, &v| acc.checked_add(v))?;
+    if total == 0 {
+        return None;
+    }
+    let mut probabilities = most_general.iter().map(|(value, &weight)| (value.clone(), scaled_down(weight, total))).collect::<BTreeMap<_, _>>();
+
+    for (level, unit_scale) in specific.iter().rev() {
+        let total = level.values().try_fold(0_u128, |acc, &v| acc.checked_add(v))?;
+        let kinds = u128::try_from(level.len()).ok()?.checked_mul(*unit_scale)?;
+        let mixed = total.checked_add(kinds)?;
+        let values = probabilities.keys().chain(level.keys()).cloned().collect::<BTreeSet<_>>();
+        probabilities = values
+            .into_iter()
+            .map(|value| {
+                let next = probabilities.get(&value).copied().unwrap_or(0);
+                let own = level.get(&value).copied().unwrap_or(0);
+                let own_fixed = scaled_down(own, mixed);
+                let back_fixed = scaled_down(kinds, mixed).checked_mul(next)? >> 64;
+                Some((value, own_fixed.saturating_add(back_fixed).min(FIXED_ONE)))
+            })
+            .collect::<Option<_>>()?;
+    }
+    Some(probabilities.into_iter().map(|(value, fixed)| (value, Probability::fixed_point(fixed))).collect())
 }
 
 fn exact_interpolation<'a, K: Ord>(levels: &[BTreeMap<&'a K, i128>]) -> Option<BTreeMap<&'a K, Probability>> {
@@ -422,5 +674,76 @@ mod tests {
         assert_eq!(Probability::new(2, 3_000_001).unwrap().to_string(), "0.000001");
         assert_eq!(Probability::new(108_340_675_114_792_281_569, 156_302_554_713_764_659_200).unwrap().to_string(), "0.693147");
         assert_eq!(Probability::fixed_point(FIXED_ONE / 4).to_string(), "0.250000");
+    }
+
+    #[test]
+    fn open_world_interpolation_preserves_exact_unit_sum_and_zero_when_no_singletons() {
+        let mut pangine = Pangine::new();
+        let a = pangine.reference_name("a");
+        let b = pangine.reference_name("b");
+        let c = pangine.reference_name("c");
+
+        // All counts >= 2 -> novelty is exact 0.
+        let closed = CompletionProjectionSupport::from([
+            (
+                a.clone(),
+                BTreeMap::from([((CompletionGrade::Exact, Relevance::DEFAULT, BTreeSet::from([QuestionSource::from_subject(a.clone())])), Relevance::new(3))]),
+            ),
+            (
+                b.clone(),
+                BTreeMap::from([((CompletionGrade::Exact, Relevance::DEFAULT, BTreeSet::from([QuestionSource::from_subject(b.clone())])), Relevance::new(2))]),
+            ),
+        ]);
+        let (seen, novel) = interpolated_open_world(&closed).unwrap();
+        assert_eq!(novel.fraction(), Some((0, 1)));
+        assert_eq!(seen[&a].fraction(), Some((3, 5)));
+        assert_eq!(seen[&b].fraction(), Some((2, 5)));
+
+        // Coarsest level has a=3, b=1, c=1 (N=5, n1=2 -> p_novel_base=2/5) and exact level has a=3.
+        let open = CompletionProjectionSupport::from([
+            (
+                a.clone(),
+                BTreeMap::from([((CompletionGrade::Exact, Relevance::DEFAULT, BTreeSet::from([QuestionSource::from_subject(a.clone())])), Relevance::new(3))]),
+            ),
+            (
+                b.clone(),
+                BTreeMap::from([(
+                    (CompletionGrade::Generalized { distance: 1 }, Relevance::DEFAULT, BTreeSet::from([QuestionSource::from_subject(b.clone())])),
+                    Relevance::new(1),
+                )]),
+            ),
+            (
+                c.clone(),
+                BTreeMap::from([(
+                    (CompletionGrade::Generalized { distance: 1 }, Relevance::DEFAULT, BTreeSet::from([QuestionSource::from_subject(c.clone())])),
+                    Relevance::new(1),
+                )]),
+            ),
+        ]);
+        let (seen, novel) = interpolated_open_world(&open).unwrap();
+        // Base: a=9/25, b=3/25, c=3/25, novel=2/5=10/25. Exact level (c=3, T=1, mixed=4):
+        // P(a) = (3 + 9/25)/4 = 84/100 = 21/25; P(b)=3/100; P(c)=3/100; P(novel)=2/20=1/10=10/100.
+        assert_eq!(seen[&a].fraction(), Some((21, 25)));
+        assert_eq!(seen[&b].fraction(), Some((3, 100)));
+        assert_eq!(seen[&c].fraction(), Some((3, 100)));
+        assert_eq!(novel.fraction(), Some((1, 10)));
+    }
+
+    #[test]
+    fn continuation_interpolation_normalizes_contexts_exactly_and_with_fixed_point_fallback() {
+        let levels = vec![
+            ContinuationLevel::Raw(BTreeMap::from([("lose", 19), ("win", 1)])),
+            ContinuationLevel::Normalized(vec![BTreeMap::from([("win", 4), ("lose", 1)]), BTreeMap::from([("win", 1), ("lose", 19)])]),
+        ];
+        let probs = interpolated_continuation(&levels).unwrap();
+        assert_eq!(probs["lose"].fraction(), Some((403, 440)));
+        assert_eq!(probs["win"].fraction(), Some((37, 440)));
+
+        // Many prime denominators force fixed-point fallback while staying calibrated.
+        let primes = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101];
+        let contexts: Vec<BTreeMap<&str, i128>> = primes.into_iter().map(|p| BTreeMap::from([("yes", p - 1), ("no", 1)])).collect();
+        let fixed_probs = interpolated_continuation(&[ContinuationLevel::Normalized(contexts)]).unwrap();
+        assert!(fixed_probs["yes"].fraction().is_none());
+        assert!(fixed_probs["yes"].as_f64() > 0.90 && fixed_probs["no"].as_f64() < 0.10);
     }
 }

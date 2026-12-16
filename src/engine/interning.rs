@@ -109,13 +109,25 @@ impl Pangine {
                 0_u8.hash(&mut hasher);
                 name.hash(&mut hasher);
             }
-            ConceptKind::Percept { name } => {
+            ConceptKind::Entity(name) => {
                 1_u8.hash(&mut hasher);
                 name.hash(&mut hasher);
             }
-            ConceptKind::Unordered => 2_u8.hash(&mut hasher),
-            ConceptKind::Ordered { components } => {
+            ConceptKind::EntityVar(name) => {
+                2_u8.hash(&mut hasher);
+                name.hash(&mut hasher);
+            }
+            ConceptKind::VocabVar(name) => {
                 3_u8.hash(&mut hasher);
+                name.hash(&mut hasher);
+            }
+            ConceptKind::Percept { name } => {
+                4_u8.hash(&mut hasher);
+                name.hash(&mut hasher);
+            }
+            ConceptKind::Unordered => 5_u8.hash(&mut hasher),
+            ConceptKind::Ordered { components } => {
+                6_u8.hash(&mut hasher);
                 components.hash(&mut hasher);
             }
         }
@@ -150,7 +162,14 @@ impl Pangine {
     }
 
     pub(super) fn live_ordinary_concepts(&self) -> impl Iterator<Item = ConceptId> + '_ {
-        self.names.values().chain(&self.composites).filter_map(Weak::upgrade).map(ConceptId)
+        self.names
+            .values()
+            .chain(self.entities.values())
+            .chain(self.entity_vars.values())
+            .chain(self.vocab_vars.values())
+            .chain(&self.composites)
+            .filter_map(Weak::upgrade)
+            .map(ConceptId)
     }
 
     pub(super) fn global_concept_map(&self) -> ConceptMap {
@@ -184,8 +203,10 @@ impl Pangine {
             // its new value.
             self.forget_partitioned_memory(percept);
         }
-        // The next question over this Percept rebuilds its index.
+        // The next question over this Percept rebuilds its index, and any
+        // previously consolidated schemas are now stale.
         self.percept_question_indexes.remove(&index);
+        self.percept_schemas.remove(&index);
         if subconcepts.is_empty() {
             self.percept_subconcepts.remove(&index);
             self.percept_value_maps.remove(&index);
@@ -302,6 +323,7 @@ impl Pangine {
         }
         self.percept_value_maps.insert(index, value_map);
         self.percept_values.remove(&index);
+        self.percept_schemas.remove(&index);
         Some(())
     }
 
@@ -348,8 +370,20 @@ impl Pangine {
         Some(self.alloc(ConceptKind::Unordered, map))
     }
 
+    fn weak_index_len(&self) -> usize {
+        self.names
+            .len()
+            .saturating_add(self.entities.len())
+            .saturating_add(self.entity_vars.len())
+            .saturating_add(self.vocab_vars.len())
+            .saturating_add(self.composites.len())
+    }
+
     fn prune_indexes(&mut self) {
         self.names.retain(|_, concept| concept.strong_count() > 0);
+        self.entities.retain(|_, concept| concept.strong_count() > 0);
+        self.entity_vars.retain(|_, concept| concept.strong_count() > 0);
+        self.vocab_vars.retain(|_, concept| concept.strong_count() > 0);
         self.composites.retain(|concept| concept.strong_count() > 0);
         self.composite_lookup.clear();
         for concept in self.composites.iter().filter_map(Weak::upgrade) {
@@ -357,12 +391,12 @@ impl Pangine {
             self.composite_lookup.entry(fingerprint).or_default().push(Rc::downgrade(&concept));
         }
 
-        let live_size = self.names.len().saturating_add(self.composites.len());
+        let live_size = self.weak_index_len();
         self.next_index_prune_size = live_size.checked_next_power_of_two().and_then(|size| size.checked_mul(2)).unwrap_or(usize::MAX).max(2);
     }
 
     pub(super) fn maybe_prune_indexes(&mut self) {
-        if self.names.len().saturating_add(self.composites.len()) >= self.next_index_prune_size {
+        if self.weak_index_len() >= self.next_index_prune_size {
             self.prune_indexes();
         }
     }

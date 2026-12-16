@@ -26,21 +26,12 @@ impl Pangine {
 
     fn format_inner(&self, concept: &ConceptId, evaluate: bool, active: &mut BTreeSet<ConceptId>, context: FormatContext) -> String {
         if !active.insert(concept.clone()) {
-            return match &concept.0.kind {
-                ConceptKind::Named(name) => self.format_named(name),
-                ConceptKind::Percept { name } => self.format_percept(name),
-                _ => format!("[#{}]", concept.index()),
-            };
+            return self.format_atom(&concept.0.kind).unwrap_or_else(|| format!("[#{}]", concept.index()));
         }
 
         let formatted = match &concept.0.kind {
-            ConceptKind::Named(name) => self.format_named(name),
-            ConceptKind::Percept { name } => {
-                if evaluate {
-                    self.get_value(concept).map_or_else(|| "[]".to_owned(), |value| self.format_inner(&value, evaluate, active, context))
-                } else {
-                    self.format_percept(name)
-                }
+            ConceptKind::Percept { .. } if evaluate => {
+                self.get_value(concept).map_or_else(|| "[]".to_owned(), |value| self.format_inner(&value, evaluate, active, context))
             }
             ConceptKind::Ordered { components } => {
                 let mut ordered = String::new();
@@ -64,27 +55,31 @@ impl Pangine {
                     unordered
                 }
             }
+            kind => self.format_atom(kind).expect("atomic concept kind"),
         };
 
         active.remove(concept);
         formatted
     }
 
-    fn format_named(&self, name: &str) -> String {
-        self.format_name(name, '[', ']', false)
+    fn format_atom(&self, kind: &ConceptKind) -> Option<String> {
+        match kind {
+            ConceptKind::Named(name) => Some(self.format_name(name, "[", ']', false)),
+            ConceptKind::Entity(name) => Some(self.format_name(name, "<", '>', false)),
+            ConceptKind::EntityVar(name) => Some(self.format_name(name, "<?", '>', false)),
+            ConceptKind::VocabVar(name) => Some(self.format_name(name, "[?", ']', false)),
+            ConceptKind::Percept { name } => Some(self.format_name(name, "{", '}', name == GLOBAL_PERCEPT_NAME)),
+            ConceptKind::Ordered { .. } | ConceptKind::Unordered => None,
+        }
     }
 
-    fn format_percept(&self, name: &str) -> String {
-        self.format_name(name, '{', '}', name == GLOBAL_PERCEPT_NAME)
-    }
-
-    fn format_name(&self, name: &str, opening: char, closing: char, reserved_compact: bool) -> String {
+    fn format_name(&self, name: &str, opening: &str, closing: char, reserved_compact: bool) -> String {
         if reserved_compact || (!name.is_empty() && name.chars().all(|character| is_name_char(character, true))) {
             return format!("{opening}{name}{closing}");
         }
 
         let mut formatted = String::new();
-        formatted.push(opening);
+        formatted.push_str(opening);
         formatted.push('"');
         for character in name.chars() {
             match character {
@@ -124,22 +119,13 @@ impl Pangine {
 
         let left_kind = &left.0.kind;
         let right_kind = &right.0.kind;
-        let left_is_percept = matches!(left_kind, ConceptKind::Percept { .. });
-        let right_is_percept = matches!(right_kind, ConceptKind::Percept { .. });
-
-        if left_is_percept != right_is_percept {
-            return right_is_percept.cmp(&left_is_percept);
+        let order = concept_kind_rank(left_kind).cmp(&concept_kind_rank(right_kind));
+        if order != Ordering::Equal {
+            return order;
         }
 
-        let left_name = match left_kind {
-            ConceptKind::Named(name) | ConceptKind::Percept { name } => Some(name),
-            _ => None,
-        };
-        let right_name = match right_kind {
-            ConceptKind::Named(name) | ConceptKind::Percept { name } => Some(name),
-            _ => None,
-        };
-
+        let left_name = atomic_concept_name(left_kind);
+        let right_name = atomic_concept_name(right_kind);
         if let (Some(left_name), Some(right_name)) = (left_name, right_name) {
             let order = left_name.cmp(right_name);
             if order != Ordering::Equal {
@@ -198,6 +184,27 @@ impl Pangine {
         }
 
         out
+    }
+}
+
+fn concept_kind_rank(kind: &ConceptKind) -> u8 {
+    match kind {
+        ConceptKind::Percept { .. } => 0,
+        ConceptKind::Named(_) => 1,
+        ConceptKind::Entity(_) => 2,
+        ConceptKind::EntityVar(_) => 3,
+        ConceptKind::VocabVar(_) => 4,
+        ConceptKind::Ordered { .. } => 5,
+        ConceptKind::Unordered => 6,
+    }
+}
+
+fn atomic_concept_name(kind: &ConceptKind) -> Option<&str> {
+    match kind {
+        ConceptKind::Named(name) | ConceptKind::Entity(name) | ConceptKind::EntityVar(name) | ConceptKind::VocabVar(name) | ConceptKind::Percept { name } => {
+            Some(name.as_str())
+        }
+        ConceptKind::Ordered { .. } | ConceptKind::Unordered => None,
     }
 }
 

@@ -543,6 +543,272 @@ fn generalized_answers_expose_name_alignments_through_api_transport_and_adjustme
     assert_eq!(split_pairs, vec![("[A]".to_owned(), "[X]".to_owned()), ("[A]".to_owned(), "[Z]".to_owned()), ("[B]".to_owned(), "[Y]".to_owned())]);
 }
 
+#[test]
+fn entity_bijection_transfers_multi_hop_relations_at_distance_zero() {
+    let mut pangine = Pangine::new();
+    must_ref(
+        &mut pangine,
+        "{family} ~= (<Alice>->[parent]-><Bob>)(<Bob>->[parent]-><Carol>)(<Alice>->[grandparent]-><Carol>)(<Alice>->[summary]->(<Carol>->[generation]->[third]))",
+    );
+    must_ref(
+        &mut pangine,
+        "{family} ~= (<Dave>->[parent]-><Eve>)(<Eve>->[parent]-><Frank>)(<Dave>->[grandparent]-><Frank>)(<Dave>->[summary]->(<Frank>->[generation]->[third]))",
+    );
+
+    // Unseen family <Tom>, <Joe>, <Max> matches both remembered families at distance 0
+    // and respecializes both atomic and structured entity outputs back to <Max>.
+    must_ref(&mut pangine, "{family} @~ (<Tom>->[parent]-><Joe>)(<Joe>->[parent]-><Max>)(<Tom>->[grandparent]->{who})(<Tom>->[summary]->{summary})");
+    assert_eq!(must_ref(&mut pangine, "^{who}"), must_ref(&mut pangine, "<Max>"));
+    assert_eq!(must_ref(&mut pangine, "^{summary}"), must_ref(&mut pangine, "<Max>->[generation]->[third]"));
+    assert_eq!(support_grades(&mut pangine, "{who}"), vec![vec![CompletionGrade::Generalized { distance: 0 }, CompletionGrade::Generalized { distance: 0 }]]);
+
+    let who = must_ref(&mut pangine, "{who}");
+    let view = pangine.answer_view(&who).expect("linked entity answer");
+    let possibilities = view.possibilities(&mut pangine).expect("inspectable entity answer");
+    assert_eq!(possibilities.len(), 1);
+    let mut all_alignments = possibilities[0]
+        .support()
+        .iter()
+        .map(|support| {
+            let mut pairs = support
+                .alignments()
+                .iter()
+                .map(|alignment| (pangine.format_concept(alignment.question(), false), pangine.format_concept(alignment.case_value(), false)))
+                .collect::<Vec<_>>();
+            pairs.sort();
+            pairs
+        })
+        .collect::<Vec<_>>();
+    all_alignments.sort();
+    assert_eq!(
+        all_alignments,
+        vec![
+            vec![("<Joe>".to_owned(), "<Bob>".to_owned()), ("<Max>".to_owned(), "<Carol>".to_owned()), ("<Tom>".to_owned(), "<Alice>".to_owned())],
+            vec![("<Joe>".to_owned(), "<Eve>".to_owned()), ("<Max>".to_owned(), "<Frank>".to_owned()), ("<Tom>".to_owned(), "<Dave>".to_owned())],
+        ]
+    );
+
+    // Asking about a remembered family literally produces Exact from its own
+    // experience (no generalized duplicate) and distance-0 from the other family.
+    must_ref(&mut pangine, "{family} @~ (<Alice>->[parent]-><Bob>)(<Bob>->[parent]-><Carol>)(<Alice>->[grandparent]->{exact_or_iso})");
+    assert_eq!(must_ref(&mut pangine, "^{exact_or_iso}"), must_ref(&mut pangine, "<Carol>"));
+    assert_eq!(support_grades(&mut pangine, "{exact_or_iso}"), vec![vec![CompletionGrade::Exact, CompletionGrade::Generalized { distance: 0 }]]);
+}
+
+#[test]
+fn entity_bijection_rejects_splits_merges_and_vocabulary_crossings() {
+    let mut pangine = Pangine::new();
+    // Closed triangle: e1 appears at both ends of the chain.
+    must_ref(&mut pangine, "{graph} ~= (<a1>->[r1]-><a2>)(<a2>->[r2]-><a3>)(<a1>->[r3]-><a3>)(<a1>->[label]->[closed])");
+    // Open path: b4 is distinct from b1.
+    must_ref(&mut pangine, "{graph} ~= (<b1>->[r1]-><b2>)(<b2>->[r2]-><b3>)(<b4>->[r3]-><b3>)(<b1>->[label]->[open])");
+    // Vocabulary-only version with the same tokens must not cross into entity slots.
+    must_ref(&mut pangine, "{graph} ~= ([c1]->[r1]->[c2])([c2]->[r2]->[c3])([c1]->[r3]->[c3])([c1]->[label]->[vocab-only])");
+
+    // Closed query matches closed triangle completely (distance 0), rejects
+    // splitting <q1> onto <b1>+<b4> (open path only partially matches 2 of 3
+    // edges), and rejects vocabulary-only cases completely.
+    must_ref(&mut pangine, "{graph} @~ (<q1>->[r1]-><q2>)(<q2>->[r2]-><q3>)(<q1>->[r3]-><q3>)(<q1>->[label]->{closed_out})");
+    assert_eq!(readings(&mut pangine, "{closed_out}"), vec![("[closed]".to_owned(), 0.75), ("[open]".to_owned(), 0.25)]);
+    assert_eq!(
+        support_grades(&mut pangine, "{closed_out}"),
+        vec![vec![CompletionGrade::Generalized { distance: 0 }], vec![CompletionGrade::ConcretePartial { unmatched_rels: 1, unmatched_clauses: 1 }]]
+    );
+
+    // Open query matches open path completely (distance 0), rejects merging
+    // <q1> and <q4> onto <a1> (closed triangle only partially matches 2 of 3
+    // edges), and rejects vocabulary-only cases completely.
+    must_ref(&mut pangine, "{graph} @~ (<q1>->[r1]-><q2>)(<q2>->[r2]-><q3>)(<q4>->[r3]-><q3>)(<q1>->[label]->{open_out})");
+    assert_eq!(readings(&mut pangine, "{open_out}"), vec![("[open]".to_owned(), 0.75), ("[closed]".to_owned(), 0.25)]);
+    assert_eq!(
+        support_grades(&mut pangine, "{open_out}"),
+        vec![vec![CompletionGrade::Generalized { distance: 0 }], vec![CompletionGrade::ConcretePartial { unmatched_rels: 1, unmatched_clauses: 1 }]]
+    );
+
+    // Vocabulary query rejects both entity cases (Named cannot bind to Entity).
+    must_ref(&mut pangine, "{graph} @~ ([v1]->[r1]->[v2])([v2]->[r2]->[v3])([v1]->[r3]->[v3])([v1]->[label]->{vocab_out})");
+    assert_eq!(readings(&mut pangine, "{vocab_out}"), vec![("[vocab-only]".to_owned(), 1.0)]);
+}
+
+#[test]
+fn partial_matching_ignores_distractors_and_prefers_connected_relational_core() {
+    let mut pangine = Pangine::new();
+    // Remember clean 3-cycle vs 2-chain examples without distractors.
+    for i in 0..3 {
+        must_ref(
+            &mut pangine,
+            &format!("{{graphs}} ~= (<a{i}_0>->[edge]-><a{i}_1>)(<a{i}_1>->[edge]-><a{i}_2>)(<a{i}_2>->[edge]-><a{i}_0>)(<a{i}_0>->[role]->[loop])"),
+        );
+        must_ref(&mut pangine, &format!("{{graphs}} ~= (<b{i}_0>->[edge]-><b{i}_1>)(<b{i}_1>->[edge]-><b{i}_2>)(<b{i}_0>->[role]->[chain])"));
+    }
+
+    // Query carries extra distractor attributes and an unrelated disconnected edge.
+    must_ref(
+        &mut pangine,
+        "{graphs} @~ (<q0>->[edge]-><q1>)(<q1>->[edge]-><q2>)(<q2>->[edge]-><q0>)(<q1>->[noise]->[extra])(<d0>->[aux]-><d1>)(<q0>->[role]->{out})",
+    );
+    let dist = readings(&mut pangine, "{out}");
+    assert_eq!(dist[0].0, "[loop]");
+    assert!(dist[0].1 > 0.75, "3-cycle should dominate despite distractors: {dist:?}");
+    let grades = support_grades(&mut pangine, "{out}");
+    assert_eq!(
+        grades[0],
+        vec![
+            CompletionGrade::ConcretePartial { unmatched_rels: 1, unmatched_clauses: 2 },
+            CompletionGrade::ConcretePartial { unmatched_rels: 1, unmatched_clauses: 2 },
+            CompletionGrade::ConcretePartial { unmatched_rels: 1, unmatched_clauses: 2 },
+        ]
+    );
+}
+
+#[test]
+fn consolidate_induces_level1_schemas_drops_noise_and_recovers_coincidental_attributes() {
+    let mut pangine = Pangine::new();
+    for i in 0..4 {
+        // Class A: 3-cycle where all 4 cases coincidentally share `n1 -> [kind] -> [mlp]`,
+        // plus varying noise on `n0 -> [tag]`.
+        let tag = if i % 2 == 0 { "[t0]" } else { "[t1]" };
+        must_ref(
+            &mut pangine,
+            &format!(
+                "{{m}} ~= (<a{i}_0>->[edge]-><a{i}_1>)(<a{i}_1>->[edge]-><a{i}_2>)(<a{i}_2>->[edge]-><a{i}_0>)(<a{i}_1>->[kind]->[mlp])(<a{i}_0>->[tag]->{tag})(<a{i}_0>->[role]->[loop])"
+            ),
+        );
+        // Class B: 2-edge chain with mixed `n1 -> [kind]`.
+        let kind = if i % 2 == 0 { "[attn]" } else { "[mlp]" };
+        must_ref(
+            &mut pangine,
+            &format!("{{m}} ~= (<b{i}_0>->[edge]-><b{i}_1>)(<b{i}_1>->[edge]-><b{i}_2>)(<b{i}_1>->[kind]->{kind})(<b{i}_0>->[role]->[chain])"),
+        );
+    }
+
+    let mem = pangine.reference_percept("m");
+    let summary = pangine.consolidate(&mem).expect("mutable memory consolidates");
+    assert!(summary.level1_schemas() >= 1, "expected induced L1 schemas: {summary:?}");
+    assert_eq!(summary.concrete_experiences(), 8);
+    let schemas = pangine.schemas(&mem);
+    assert!(!schemas.is_empty());
+    assert!(schemas.iter().all(|schema| pangine.format_concept(schema.concept(), false).contains("<?e0>")));
+
+    // Query: 3-cycle with flipped coincidental attribute `kind = [attn]`.
+    // M6 keeps the 3-cycle relational skeleton intact and degrades gracefully on the attribute.
+    must_ref(&mut pangine, "{m} @~ (<q0>->[edge]-><q1>)(<q1>->[edge]-><q2>)(<q2>->[edge]-><q0>)(<q1>->[kind]->[attn])(<q0>->[role]->{out})");
+    let dist = readings(&mut pangine, "{out}");
+    assert_eq!(dist[0].0, "[loop]");
+    assert!(dist[0].1 > 0.7, "M6 should recover the 3-cycle schema despite flipped attribute: {dist:?}");
+
+    // Verify schema provenance and exact per-experience deduplication (8 total experiences across all possibilities).
+    let out = must_ref(&mut pangine, "{out}");
+    let view = pangine.answer_view(&out).expect("linked schema answer");
+    let possibilities = view.possibilities(&mut pangine).expect("inspectable schema answer");
+    let total_dedup_strength: i64 = possibilities.iter().map(|p| p.strength().count()).sum();
+    assert_eq!(total_dedup_strength, 8, "every concrete experience must be counted exactly once");
+    assert!(possibilities[0].support().iter().any(|s| s.schema().is_some() && matches!(s.grade(), CompletionGrade::SchemaL1 { .. })));
+
+    // Adding a new experience invalidates stale schemas cleanly.
+    must_ref(&mut pangine, "{m} ~= (<x0>->[edge]-><x1>)(<x0>->[role]->[chain])");
+    assert!(pangine.schemas(&mem).is_empty(), "mutating memory clears stale derived schemas");
+}
+
+#[test]
+fn consolidate_induces_level2_schemas_for_unseen_relation_transfer() {
+    let mut pangine = Pangine::new();
+    for (d_idx, (prim, sec)) in [("pipe", "bypass"), ("flow", "leap")].into_iter().enumerate() {
+        for i in 0..4 {
+            must_ref(
+                &mut pangine,
+                &format!(
+                    "{{m}} ~= (<a{d_idx}_{i}_0>->[{prim}]-><a{d_idx}_{i}_1>)(<a{d_idx}_{i}_1>->[{prim}]-><a{d_idx}_{i}_2>)(<a{d_idx}_{i}_2>->[{prim}]-><a{d_idx}_{i}_0>)(<a{d_idx}_{i}_0>->[role]->[loop])"
+                ),
+            );
+            must_ref(
+                &mut pangine,
+                &format!(
+                    "{{m}} ~= (<b{d_idx}_{i}_0>->[{prim}]-><b{d_idx}_{i}_1>)(<b{d_idx}_{i}_1>->[{sec}]-><b{d_idx}_{i}_2>)(<b{d_idx}_{i}_0>->[role]->[chain])"
+                ),
+            );
+        }
+    }
+
+    let mem = pangine.reference_percept("m");
+    let summary = pangine.consolidate(&mem).expect("consolidate multi-domain memory");
+    assert!(summary.level1_schemas() >= 2, "expected L1 schemas per domain: {summary:?}");
+    assert!(summary.level2_schemas() >= 1, "expected L2 cross-domain schemas: {summary:?}");
+    assert!(
+        pangine.schemas(&mem).iter().any(|s| s.tier() == pangine::SchemaTier::Level2 && pangine.format_concept(s.concept(), false).contains("[?r0]")),
+        "expected an inspectable Level-2 schema with relation variables"
+    );
+
+    // Query in completely unseen Domain C (`[wire]` / `[jump]`).
+    must_ref(&mut pangine, "{m} @~ (<c0>->[wire]-><c1>)(<c1>->[wire]-><c2>)(<c2>->[wire]-><c0>)(<c0>->[role]->{loop_out})");
+    let loop_dist = readings(&mut pangine, "{loop_out}");
+    assert_eq!(loop_dist[0].0, "[loop]");
+    assert!(loop_dist[0].1 > 0.8, "expected unseen-relation loop transfer: {loop_dist:?}");
+    let loop_out = must_ref(&mut pangine, "{loop_out}");
+    let loop_poss = pangine.answer_view(&loop_out).unwrap().possibilities(&mut pangine).unwrap();
+    assert!(loop_poss[0].support().iter().any(|s| {
+        matches!(s.grade(), CompletionGrade::SchemaL2 { .. })
+            && s.alignments()
+                .iter()
+                .any(|a| pangine.format_concept(a.question(), false) == "[wire]" && pangine.format_concept(a.case_value(), false) == "[?r0]")
+    }));
+
+    must_ref(&mut pangine, "{m} @~ (<c0>->[wire]-><c1>)(<c1>->[jump]-><c2>)(<c0>->[role]->{chain_out})");
+    let chain_dist = readings(&mut pangine, "{chain_out}");
+    assert_eq!(chain_dist[0].0, "[chain]");
+    assert!(chain_dist[0].1 > 0.8, "expected unseen-relation chain transfer: {chain_dist:?}");
+}
+
+#[test]
+fn consolidate_retains_bic_verified_exception_entity_schema() {
+    let mut pangine = Pangine::new();
+    // Normal contexts: `[push]` usually wins, `[pull]` usually loses.
+    for i in 0..5 {
+        for _ in 0..4 {
+            must_ref(&mut pangine, &format!("{{m}} ~= (<ctx_{i}>->[action]->[push])(<ctx_{i}>->[outcome]->[win])"));
+            must_ref(&mut pangine, &format!("{{m}} ~= (<ctx_{i}>->[action]->[pull])(<ctx_{i}>->[outcome]->[lose])"));
+        }
+        must_ref(&mut pangine, &format!("{{m}} ~= (<ctx_{i}>->[action]->[push])(<ctx_{i}>->[outcome]->[lose])"));
+    }
+    // Exception context `<exc_0>`: `[push]` almost always loses.
+    for _ in 0..16 {
+        must_ref(&mut pangine, "{m} ~= (<exc_0>->[action]->[push])(<exc_0>->[outcome]->[lose])");
+    }
+    must_ref(&mut pangine, "{m} ~= (<exc_0>->[action]->[push])(<exc_0>->[outcome]->[win])");
+
+    let mem = pangine.reference_percept("m");
+    let summary = pangine.consolidate(&mem).expect("consolidate exception memory");
+    assert!(summary.level1_schemas() >= 2, "expected general schemas plus concrete <exc_0> exception: {summary:?}");
+    assert!(
+        pangine.schemas(&mem).iter().any(|s| pangine.format_concept(s.concept(), false).contains("<exc_0>")),
+        "expected BIC-verified concrete <exc_0> exception schema"
+    );
+
+    // Querying `<exc_0>` hits the finer concrete-entity schema (plus exact) and predicts `[lose]`.
+    must_ref(&mut pangine, "{m} @~ (<exc_0>->[action]->[push])(<exc_0>->[outcome]->{exc_out})");
+    let exc_dist = readings(&mut pangine, "{exc_out}");
+    assert_eq!(exc_dist[0].0, "[lose]");
+    assert!(exc_dist[0].1 > 0.75, "exception context should strongly prefer [lose]: {exc_dist:?}");
+}
+
+#[test]
+fn consolidate_induces_entity_output_schema_for_grandparent() {
+    let mut pangine = Pangine::new();
+    must_ref(&mut pangine, "{family} ~= (<Alice>->[parent]-><Bob>)(<Bob>->[parent]-><Carol>)(<Alice>->[grandparent]-><Carol>)");
+    must_ref(&mut pangine, "{family} ~= (<Dave>->[parent]-><Eve>)(<Eve>->[parent]-><Frank>)(<Dave>->[grandparent]-><Frank>)");
+    must_ref(&mut pangine, "{family} ~= (<Gina>->[parent]-><Hank>)(<Hank>->[parent]-><Iris>)(<Gina>->[grandparent]-><Iris>)");
+
+    let family = pangine.reference_percept("family");
+    let summary = pangine.consolidate(&family).expect("consolidate family");
+    assert_eq!(summary.level1_schemas(), 1);
+    let schema_text = pangine.format_concept(pangine.schemas(&family)[0].concept(), false);
+    assert!(schema_text.contains("[grandparent]"), "expected grandparent schema: {schema_text}");
+
+    must_ref(&mut pangine, "{family} @~ (<Tom>->[parent]-><Joe>)(<Joe>->[parent]-><Max>)(<Tom>->[grandparent]->{who})");
+    assert_eq!(must_ref(&mut pangine, "^{who}"), must_ref(&mut pangine, "<Max>"));
+    assert!(support_grades(&mut pangine, "{who}")[0].iter().all(|grade| matches!(grade, CompletionGrade::SchemaL1 { .. })));
+}
+
 fn support_grades(pangine: &mut Pangine, projection: &str) -> Vec<Vec<CompletionGrade>> {
     let projection = must_ref(pangine, projection);
     let view = pangine.answer_view(&projection).expect("linked answer");

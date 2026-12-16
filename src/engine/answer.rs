@@ -116,7 +116,7 @@ impl AnswerView {
         }
 
         let support = pangine.completion_projection_support(&self.answer.result, &self.projection)?;
-        let mut alignments = pangine.completion_projection_alignments(&self.answer.result, &self.projection)?;
+        let mut metadata = pangine.completion_projection_metadata(&self.answer.result, &self.projection)?;
         let probabilities = pangine.projection_probabilities(&self.answer.result, &self.projection)?;
         let mut complete_rows = BTreeMap::new();
         for completion in &self.answer.result.completions {
@@ -132,7 +132,7 @@ impl AnswerView {
                 let support = derivations
                     .into_iter()
                     .map(|((grade, factor, sources), weight)| {
-                        let support_alignments = alignments.remove(&(value.clone(), (grade, factor, sources.clone()))).unwrap_or_default();
+                        let (support_alignments, schema) = metadata.remove(&(value.clone(), (grade, factor, sources.clone()))).unwrap_or_default();
                         AnswerSupport {
                             grade,
                             weight,
@@ -141,6 +141,7 @@ impl AnswerView {
                                 .map(|source| AnswerSource { subject: source.subject().clone(), concept: source.concept, relevance: source.relevance })
                                 .collect(),
                             alignments: support_alignments,
+                            schema,
                         }
                     })
                     .collect();
@@ -163,6 +164,51 @@ impl AnswerView {
             possibility.is_top_tie = Some(possibility.probability) == greatest;
         }
         Some(possibilities)
+    }
+
+    /// Returns the Good-Turing probability reserved for an unseen (novel)
+    /// outcome based on single-count outcomes (`n1`) at the coarsest level of
+    /// this answer, propagated through every finer Witten-Bell level.
+    ///
+    /// Returns exact `0` whenever every outcome at the coarsest level has
+    /// evidence count at least `2` (`n1 == 0`).
+    pub fn novelty_probability(&self, pangine: &mut Pangine) -> Option<Probability> {
+        Some(self.open_world_probabilities(pangine)?.novel)
+    }
+
+    /// Returns the open-world probability distribution over seen outcomes plus
+    /// the Good-Turing novelty event (`sum(seen) + novel == 1`).
+    ///
+    /// When no outcome at the coarsest level has count `1` (`n1 == 0`),
+    /// `novel` is exact `0` and every seen probability matches
+    /// [`Self::possibilities`] identically.
+    pub fn open_world_probabilities(&self, pangine: &mut Pangine) -> Option<OpenWorldDistribution> {
+        if !pangine.owns_answer(&self.answer) {
+            return None;
+        }
+        let (seen, novel) = pangine.open_world_projection_probabilities(&self.answer.result, &self.projection)?;
+        Some(OpenWorldDistribution { seen, novel })
+    }
+
+    /// Reads each projected value's probability using explicit-scope
+    /// Kneser-Ney normalized context-continuation weighting for
+    /// `context_entity`.
+    ///
+    /// Derivations in which `context_entity` matched literally retain their
+    /// raw evidence counts at a finer same-context tier. Derivations in which
+    /// `context_entity` aligned to a different case entity are grouped by that
+    /// substituted context entity so each distinct source context contributes
+    /// equal total continuation weight (distributed by its empirical outcome
+    /// shares), preventing one heavily repeated exception context from
+    /// swamping generalization to fresh contexts.
+    ///
+    /// Returns `None` when the answer is foreign or `context_entity` is not an
+    /// owned `Entity` concept.
+    pub fn continuation_probabilities(&self, pangine: &mut Pangine, context_entity: &ConceptId) -> Option<BTreeMap<ConceptId, Probability>> {
+        if !pangine.owns_answer(&self.answer) {
+            return None;
+        }
+        pangine.continuation_projection_probabilities(&self.answer.result, &self.projection, context_entity)
     }
 
     /// Chooses this projection and returns the selected Concept together with
@@ -205,6 +251,26 @@ impl AnswerView {
 
         let result = pangine.adjust_completion_result(&self.answer.result, &self.projection, &adjustment.answer.result, &adjustment.projection, factor)?;
         self.answer.derived(result).view(pangine, self.projection.clone())
+    }
+}
+
+/// An open-world probability distribution over seen outcomes plus an explicit
+/// Good-Turing novelty event for unseen outcomes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenWorldDistribution {
+    seen: BTreeMap<ConceptId, Probability>,
+    novel: Probability,
+}
+
+impl OpenWorldDistribution {
+    /// Returns the open-world probabilities assigned to seen outcomes.
+    pub fn seen(&self) -> &BTreeMap<ConceptId, Probability> {
+        &self.seen
+    }
+
+    /// Returns the probability reserved for an unseen (novel) outcome.
+    pub fn novel(&self) -> Probability {
+        self.novel
     }
 }
 
@@ -269,6 +335,7 @@ pub struct AnswerSupport {
     weight: Relevance,
     sources: Vec<AnswerSource>,
     alignments: Vec<CompletionAlignment>,
+    schema: Option<ConceptId>,
 }
 
 impl AnswerSupport {
@@ -291,6 +358,12 @@ impl AnswerSupport {
     /// generalized support, or an empty slice for exact and composed supports.
     pub fn alignments(&self) -> &[CompletionAlignment] {
         &self.alignments
+    }
+
+    /// Returns the consolidated schema Concept behind a Level-1 or Level-2
+    /// schema support, if any.
+    pub fn schema(&self) -> Option<&ConceptId> {
+        self.schema.as_ref()
     }
 }
 

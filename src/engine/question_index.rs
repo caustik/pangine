@@ -76,7 +76,7 @@ impl PerceptQuestionIndex {
 
         self.sources_by_shape.entry(concept.0.shape()).or_default().insert(source.clone());
         match &concept.0.kind {
-            ConceptKind::Named(_) => {
+            ConceptKind::Named(_) | ConceptKind::Entity(_) | ConceptKind::EntityVar(_) | ConceptKind::VocabVar(_) => {
                 self.sources_by_anchor.entry(concept.clone()).or_default().insert(source.clone());
             }
             ConceptKind::Ordered { components } => {
@@ -104,8 +104,12 @@ fn ordered_positions(concept: &ConceptId) -> impl Iterator<Item = OrderedPositio
     components
         .iter()
         .enumerate()
-        .filter(|(_, component)| matches!(component.0.kind, ConceptKind::Named(_)))
+        .filter(|(_, component)| is_literal_atom(component))
         .map(move |(position, component)| (components.len(), position, component.clone()))
+}
+
+fn is_literal_atom(concept: &ConceptId) -> bool {
+    matches!(concept.0.kind, ConceptKind::Named(_) | ConceptKind::Entity(_) | ConceptKind::EntityVar(_) | ConceptKind::VocabVar(_))
 }
 
 fn intersection<'a>(postings: impl IntoIterator<Item = &'a BTreeSet<ConceptId>>) -> BTreeSet<ConceptId> {
@@ -123,7 +127,7 @@ fn required_anchors(concept: &ConceptId) -> BTreeSet<ConceptId> {
     }
 
     match &concept.0.kind {
-        ConceptKind::Named(_) => BTreeSet::from([concept.clone()]),
+        ConceptKind::Named(_) | ConceptKind::Entity(_) | ConceptKind::EntityVar(_) | ConceptKind::VocabVar(_) => BTreeSet::from([concept.clone()]),
         ConceptKind::Percept { .. } => BTreeSet::new(),
         ConceptKind::Ordered { components } => components.iter().flat_map(required_anchors).collect(),
         ConceptKind::Unordered => {

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use pangine::{AnswerPossibility, CompletionGrade, ConceptId, ConceptKind, Pangine, Relevance};
+use pangine::{AnswerPossibility, CompletionGrade, ConceptId, ConceptKind, Pangine, Relevance, SchemaTier};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use wasm_bindgen::prelude::*;
@@ -42,6 +42,8 @@ struct ConceptEdge {
 struct InspectionView {
     projection: String,
     possibilities: Vec<PossibilityView>,
+    novelty_probability: f64,
+    novelty_probability_text: String,
 }
 
 #[derive(Serialize)]
@@ -71,6 +73,8 @@ struct SupportView {
     weight: String,
     sources: Vec<SourceView>,
     alignments: Vec<AlignmentView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -79,6 +83,22 @@ struct SourceView {
     subject: String,
     concept: String,
     count: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SchemaOutcomeView {
+    value: String,
+    count: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SchemaView {
+    tier: &'static str,
+    concept: String,
+    total_support: String,
+    outcomes: Vec<SchemaOutcomeView>,
 }
 
 struct SessionCore {
@@ -125,14 +145,42 @@ impl SessionCore {
         Ok(concept.and_then(|concept| self.engine.partition_of(&concept)))
     }
 
+    fn schemas(&mut self, memory: &str) -> Result<String, String> {
+        let percept =
+            self.engine.reference_concept(memory).map_err(|error| error.to_string())?.ok_or_else(|| "schemas expects one mutable Percept memory".to_owned())?;
+        let views = self
+            .engine
+            .schemas(&percept)
+            .into_iter()
+            .map(|schema| {
+                let tier = match schema.tier() {
+                    SchemaTier::Level1 => "L1",
+                    SchemaTier::Level2 => "L2",
+                };
+                let mut outcomes = schema.outcome_support().iter().map(|(value, count)| (self.engine.format_concept(value, false), *count)).collect::<Vec<_>>();
+                outcomes.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+                SchemaView {
+                    tier,
+                    concept: self.engine.format_concept(schema.concept(), false),
+                    total_support: schema.total_support().to_string(),
+                    outcomes: outcomes.into_iter().map(|(value, count)| SchemaOutcomeView { value, count: count.to_string() }).collect(),
+                }
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_string(&views).map_err(|error| error.to_string())
+    }
+
     fn inspect(&mut self, operand: &str) -> Result<String, String> {
         let projection =
             self.engine.reference_concept(operand).map_err(|error| error.to_string())?.ok_or_else(|| "inspect expects one linked Answer operand".to_owned())?;
         let answer = self.engine.answer_view(&projection).ok_or_else(|| "operand is not part of one linked Answer".to_owned())?;
         let possibilities = answer.possibilities(&mut self.engine).ok_or_else(|| "linked Answer could not be inspected".to_owned())?;
+        let novelty = answer.novelty_probability(&mut self.engine).ok_or_else(|| "linked Answer could not be inspected".to_owned())?;
         let view = InspectionView {
             projection: self.engine.format_concept(&projection, false),
             possibilities: possibilities.iter().map(|possibility| self.possibility_view(possibility)).collect(),
+            novelty_probability: novelty.as_f64(),
+            novelty_probability_text: novelty.to_string(),
         };
         serde_json::to_string(&view).map_err(|error| error.to_string())
     }
@@ -145,7 +193,11 @@ impl SessionCore {
                 let (grade, distance) = match support.grade() {
                     CompletionGrade::Exact => ("exact", None),
                     CompletionGrade::Composed => ("composed", None),
+                    CompletionGrade::SchemaL1 { unmatched_clauses, .. } => ("schema_l1", Some(unmatched_clauses)),
                     CompletionGrade::Generalized { distance } => ("generalized", Some(distance)),
+                    CompletionGrade::ConcretePartial { unmatched_clauses, .. } => ("concrete_partial", Some(unmatched_clauses)),
+                    CompletionGrade::SchemaL2 { unmatched_clauses, .. } => ("schema_l2", Some(unmatched_clauses)),
+                    CompletionGrade::GlobalBackoff => ("global_backoff", None),
                 };
                 let sources = support
                     .sources()
@@ -165,7 +217,8 @@ impl SessionCore {
                     })
                     .collect::<Vec<_>>();
                 alignments.sort_by(|left, right| left.question.cmp(&right.question).then_with(|| left.case_value.cmp(&right.case_value)));
-                SupportView { grade, distance, weight: support.weight().count().to_string(), sources, alignments }
+                let schema = support.schema().map(|schema| self.engine.format_concept(schema, false));
+                SupportView { grade, distance, weight: support.weight().count().to_string(), sources, alignments, schema }
             })
             .collect();
         PossibilityView {
@@ -224,6 +277,9 @@ impl<'a> GraphBuilder<'a> {
         };
         let (kind_name, label) = match &kind {
             ConceptKind::Named(name) => ("named", name.clone()),
+            ConceptKind::Entity(name) => ("entity", name.clone()),
+            ConceptKind::EntityVar(name) => ("entityVar", name.clone()),
+            ConceptKind::VocabVar(name) => ("vocabVar", name.clone()),
             ConceptKind::Percept { name } => ("percept", name.clone()),
             ConceptKind::Unordered => ("unordered", "unordered composition".to_owned()),
             ConceptKind::Ordered { .. } => ("ordered", "ordered composition".to_owned()),
@@ -232,7 +288,7 @@ impl<'a> GraphBuilder<'a> {
         self.nodes.push(ConceptNode { id: concept.index(), kind: kind_name, label, canonical: self.engine.format_concept(concept, false) });
 
         match kind {
-            ConceptKind::Named(_) => {}
+            ConceptKind::Named(_) | ConceptKind::Entity(_) | ConceptKind::EntityVar(_) | ConceptKind::VocabVar(_) => {}
             ConceptKind::Percept { .. } => {
                 for (index, (relevance, child)) in self.engine.get_relevance_map(concept).into_iter().enumerate() {
                     self.add_edge(concept, &child, "member", Some(concept.index()), index, relevance);
@@ -352,6 +408,12 @@ impl PangineSession {
     /// to as an experience, or undefined when the text is no Concept.
     pub fn partition_of(&mut self, experience: &str) -> Result<Option<usize>, JsValue> {
         self.core.partition_of(experience).map_err(|error| JsValue::from_str(&error))
+    }
+
+    /// Returns the currently consolidated schemas for one mutable memory
+    /// Percept as JSON.
+    pub fn schemas(&mut self, memory: &str) -> Result<String, JsValue> {
+        self.core.schemas(memory).map_err(|error| JsValue::from_str(&error))
     }
 }
 
@@ -624,5 +686,48 @@ mod tests {
         assert!(!nodes.iter().any(|node| node["canonical"] == "[cat]"));
         assert!(!nodes.iter().any(|node| node["canonical"] == "[eats]"));
         assert!(!nodes.iter().any(|node| node["canonical"] == "[cat][eats]"));
+    }
+
+    #[test]
+    fn graph_exposes_entity_and_schema_variable_node_kinds() {
+        let mut session = SessionCore::default();
+        let json = session.execute("(<Tom>->[parent]-><Joe>)(<?e1>->[?r1]-><?e2>)").unwrap();
+        let view: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let nodes = view["nodes"].as_array().unwrap();
+
+        assert!(nodes.iter().any(|node| node["kind"] == "entity" && node["label"] == "Tom" && node["canonical"] == "<Tom>"));
+        assert!(nodes.iter().any(|node| node["kind"] == "entityVar" && node["label"] == "e1" && node["canonical"] == "<?e1>"));
+        assert!(nodes.iter().any(|node| node["kind"] == "vocabVar" && node["label"] == "r1" && node["canonical"] == "[?r1]"));
+    }
+
+    #[test]
+    fn consolidate_and_schemas_expose_induced_level1_and_level2_rules() {
+        let mut session = SessionCore::default();
+        for (domain_idx, (prim, sec)) in [("pipe", "bypass"), ("flow", "leap")].into_iter().enumerate() {
+            for i in 0..4 {
+                session
+                    .run(&format!(
+                        "{{cases}} ~= (<a{domain_idx}_{i}_0>->[{prim}]-><a{domain_idx}_{i}_1>)(<a{domain_idx}_{i}_1>->[{prim}]-><a{domain_idx}_{i}_2>)(<a{domain_idx}_{i}_2>->[{prim}]-><a{domain_idx}_{i}_0>)(<a{domain_idx}_{i}_0>->[role]->[loop])"
+                    ))
+                    .unwrap();
+                session
+                    .run(&format!(
+                        "{{cases}} ~= (<b{domain_idx}_{i}_0>->[{prim}]-><b{domain_idx}_{i}_1>)(<b{domain_idx}_{i}_1>->[{sec}]-><b{domain_idx}_{i}_2>)(<b{domain_idx}_{i}_0>->[role]->[chain])"
+                    ))
+                    .unwrap();
+            }
+        }
+        session.execute("consolidate {cases}").unwrap();
+        let schemas: serde_json::Value = serde_json::from_str(&session.schemas("{cases}").unwrap()).unwrap();
+        let schemas = schemas.as_array().unwrap();
+        assert!(schemas.iter().any(|schema| schema["tier"] == "L1"));
+        assert!(schemas.iter().any(|schema| schema["tier"] == "L2" && schema["concept"].as_str().unwrap().contains("[?r0]")));
+
+        session.run("{cases} @~ (<q0>->[wire]-><q1>)(<q1>->[wire]-><q2>)(<q2>->[wire]-><q0>)(<q0>->[role]->{out})").unwrap();
+        let inspected: serde_json::Value = serde_json::from_str(&session.inspect("{out}").unwrap()).unwrap();
+        assert_eq!(inspected["possibilities"][0]["value"], "[loop]");
+        assert_eq!(inspected["possibilities"][0]["support"][0]["grade"], "schema_l2");
+        assert!(inspected["possibilities"][0]["support"][0]["schema"].as_str().unwrap().contains("[?r0]"));
+        assert_eq!(inspected["noveltyProbabilityText"], "0");
     }
 }

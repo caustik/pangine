@@ -1,6 +1,6 @@
 # Pangine
 
-Pangine is an experimental language for writing experience as simple shapes and asking questions of it. It answers exactly from what it remembers, or with graded answers composed from parts and generalized from similar cases, and every answer keeps its sources.
+Pangine is an experimental language for writing experience as simple shapes and asking questions of it. It distinguishes entities from vocabulary, consolidates recurring patterns into inspectable variable-bearing Concept schemas, answers exactly or with graded partial and schema-backed matches, and keeps the concrete sources behind every answer.
 
 Created by [Aaron (`caustik`)](https://github.com/caustik) and released by APU Software, LLC.
 
@@ -39,14 +39,17 @@ The same grammar describes information, questions, and answers:
 
 ```text
 [cat]
+<Alice>
+<?e0>
+[?r0]
 ["C:\\Music\\Track 01.wav"]
 ["{\"revision\":2}"]
 [cat]->[purrs]
 [cat][dog]
-([person]->[Alice])([pet]->[cat])
+(<Alice>->[parent-of]-><Bob>)(<Bob>->[parent-of]-><Carol>)
 ```
 
-Use `[name]` for names made from ASCII letters, digits, spaces, `_`, and `-`. Use `["escaped text"]` for any other UTF-8 text. Percepts use the parallel `{name}` and `{"escaped text"}` forms. Escaped text supports `\"`, `\\`, `\0`, `\b`, `\t`, `\n`, `\f`, `\r`, and `\u{...}`. Both Concept spellings create the same kind of opaque named Concept, so `["cat"]` formats canonically as `[cat]`.
+Use `[name]` for vocabulary names (types, relations, states, labels) made from ASCII letters, digits, spaces, `_`, and `-`, and `["escaped text"]` for any other UTF-8 text. Use `<name>` (or `<"escaped text">`) for distinct individual entities, such as people, nodes, or contexts, whose names can be aligned 1-to-1 across cases. Use `<?name>` for entity schema variables and `[?name]` for vocabulary/relation schema variables. Percepts use the parallel `{name}` and `{"escaped text"}` forms. Escaped text supports `\"`, `\\`, `\0`, `\b`, `\t`, `\n`, `\f`, `\r`, and `\u{...}`. Both spellings of a kind create the same canonical Concept, so `["cat"]` formats as `[cat]` and `<"Alice">` formats as `<Alice>`.
 
 `[]` remains no Concept. `[""]` is a normal named Concept whose name is the empty string, while an absent optional relationship is represented by leaving that relationship out. The corresponding Percept is `{""}`.
 
@@ -125,9 +128,9 @@ I think of `@` as leaving possible answers together and `^` as collapsing them t
 
 Every selected source Percept on the left of `@` can add support to matching results. When a current value should only restrict the question, read it with `$` inside the question instead.
 
-## Graded questions
+## Graded questions, entities, and schemas
 
-`@` answers only from experience that fits the question as asked. `@~` asks the same question, then widens it when experience is thin, in two steps: parts of the question that share no blank may come from separate experiences, and a single remembered case may match the question's shape with some of its names changed.
+`@` answers only from experience that fits the question as asked. `@~` asks the same question, then widens it when experience is thin: parts of the question that share no blank may come from separate experiences, a remembered case may match the question's shape with some of its names changed or with unrelated distractor clauses omitted, and consolidated Concept schemas may transfer recurring patterns to new entities or new relations.
 
 ```text
 command> {closet} ~= ([top]->[red])([bottom]->[jeans])
@@ -184,6 +187,32 @@ command> ${who}
 No family mentions Joe, so `@` finds nothing. `@~` compares the question with each remembered family as one complete case using bounded branch-and-bound alignment search. The distance counts the name occurrences that differ, here Joe twice, Sue twice, and Kim once, plus one more for each extra value that a name the question repeats would take, so a match that split Joe into two different people would be farther away. In both families the grandchild sits where the question's `[Kim]` sits, so each family answers `[Kim]` in the question's own terms, and `@~` completes the whole family it never saw. Unambiguously aligned names map back into the question's terms recursively inside structured answer values as well as atomic names. A case counts only if it shares at least one name with the question, each part of the question must come from a different part of the case, and an experience whose alignment search exceeds the per-experience step budget (configurable in Rust with `set_generalization_step_budget`) is skipped and reported on `CompletionResult` rather than emitting an unproven distance or exhausting memory. Only names inside ordered relationships can change; a name that is itself a member of an unordered group still matches by identity.
 
 Each distance forms one more level below the composed answers, and the same interpolation runs down every level. It runs once over the answer's complete rows, and reading a single output adds the rows that give each value, so every view of one answer agrees. `inspect` marks composed rows with the separate experiences they came from and generalized rows with their distance, case, and differing question-to-case name alignments (`aligned: [Joe]~[Tom], ...`). When nothing fits at any level, `@~` returns `[]`. A graded question with only exact rows answers exactly like `@`.
+
+When individuals are written as explicit entities (`<Tom>`, `<Bob>`, `<Ann>`) rather than vocabulary symbols (`[parent-of]`), `@~` aligns entities with a strict 1-to-1 bijection at distance 0 (while keeping literal same-entity matches in the finer exact level) and can match connected relational subgraphs even when a query carries unrelated distractor clauses. Calling `consolidate {memory}` in the console (or `Pangine::consolidate` in Rust) distills recurring patterns into ordinary variable-bearing Concepts pruned by the Bayesian Information Criterion (BIC): Level-1 schemas (`<?e>`) abstract entities within a relation domain, and Level-2 schemas (`[?r]`) abstract relations across domains that share the same structural shape:
+
+```text
+command> {families} ~= (<Tom>->[parent-of]-><Bob>)(<Bob>->[parent-of]-><Ann>)(<Tom>->[grandparent-of]-><Ann>)
+  <Bob>->[parent-of]-><Ann>
+  <Tom>->[grandparent-of]-><Ann>
+  <Tom>->[parent-of]-><Bob>
+command> {families} ~= (<Liz>->[parent-of]-><Max>)(<Max>->[parent-of]-><Ivy>)(<Liz>->[grandparent-of]-><Ivy>)
+  (<Bob>->[parent-of]-><Ann>)(<Tom>->[grandparent-of]-><Ann>)(<Tom>->[parent-of]-><Bob>)
+  (<Liz>->[grandparent-of]-><Ivy>)(<Liz>->[parent-of]-><Max>)(<Max>->[parent-of]-><Ivy>)
+command> {families} ~= (<Ada>->[parent-of]-><Ben>)(<Ben>->[parent-of]-><Cy>)(<Ada>->[grandparent-of]-><Cy>)
+  (<Ada>->[grandparent-of]-><Cy>)(<Ada>->[parent-of]-><Ben>)(<Ben>->[parent-of]-><Cy>)
+  (<Bob>->[parent-of]-><Ann>)(<Tom>->[grandparent-of]-><Ann>)(<Tom>->[parent-of]-><Bob>)
+  (<Liz>->[grandparent-of]-><Ivy>)(<Liz>->[parent-of]-><Max>)(<Max>->[parent-of]-><Ivy>)
+command> consolidate {families}
+  consolidated {families}: 1 L1, 0 L2 schemas from 3 experiences (1 group)
+command> schemas {families}
+  [L1 support=3 (<?e2>:3)] (<?e0>->[grandparent-of]-><?e2>)(<?e0>->[parent-of]-><?e1>)(<?e1>->[parent-of]-><?e2>)
+command> {families} @~ (<Joe>->[parent-of]-><Sue>)(<Sue>->[parent-of]-><Kim>)(<Joe>->[hobby]->[chess])(<Joe>->[grandparent-of]->{who})
+  x3((<Joe>->[grandparent-of]-><Kim>)(<Joe>->[hobby]->[chess])(<Joe>->[parent-of]-><Sue>)(<Sue>->[parent-of]-><Kim>))
+command> ${who}
+  <Kim>
+```
+
+Schemas are derived indexes over concrete experience, not copies of it: `inspect` reports both the schema Concept that matched and the concrete experiences proving it, counting each experience once at its finest matching grade. Mutating a memory clears stale schemas until `consolidate` is called again. For open-world and skewed-context calibration, Rust's `AnswerView` also exposes Good-Turing novelty escape (`novelty_probability` and `open_world_probabilities`, shown as `(novel)` in `inspect` when global backoff has single-count outcomes) and explicit-scope Kneser-Ney continuation weighting (`continuation_probabilities`).
 
 Probabilities stay exact fractions while their arithmetic fits in 128 bits, which covers every example here. A large graded answer can need more. When `$` would need shares too large for its 64-bit evidence counts, it shows millionths, rounded to add up to one million, and past 128 bits the interpolation continues in fixed point. `inspect` prints a probability as a fraction, or as a six-place decimal when its denominator is above one million or it was computed in fixed point. Every step uses integer arithmetic, so the console and the browser compute the same values.
 
@@ -310,8 +339,12 @@ In Rust, `set_partitions`, `partition_count`, `drop_partition`, and `partition_o
 | Form | Meaning |
 | --- | --- |
 | `[]` | No Concept |
-| `[name]` | Named Concept |
-| `["escaped text"]` | Named Concept containing escaped UTF-8 text |
+| `[name]` | Named vocabulary Concept |
+| `["escaped text"]` | Named vocabulary Concept containing escaped UTF-8 text |
+| `<name>` | Entity Concept (individual aligned 1-to-1 across cases) |
+| `<"escaped text">` | Entity Concept containing escaped UTF-8 text |
+| `<?name>` | Entity schema variable Concept |
+| `[?name]` | Vocabulary/relation schema variable Concept |
 | `{memory}` | Mutable Percept reference |
 | `{"escaped text"}` | Mutable Percept reference containing escaped UTF-8 text |
 | `[A]->[B]->[C]` | Ordered Concept |
@@ -328,7 +361,7 @@ In Rust, `set_partitions`, `partition_count`, `drop_partition`, and `partition_o
 | `{memory} /= expression` | Merge inverted direct members into the value |
 | `{memory} ~= expression` | Capture assigned inputs and remember one experience |
 | `subject @ question` | Fill blanks from a Concept or one or more Percepts |
-| `subject @~ question` | Ask the same question, also composing parts and generalizing from similar cases |
+| `subject @~ question` | Ask the same question, also composing parts, matching connected partial subgraphs, generalizing from similar cases, and applying consolidated schemas |
 | `{target} @+= {evidence}` | Add the evidence of matching rows from another linked answer |
 | `{target} @-= {evidence}` | Subtract the evidence of matching rows from another linked answer |
 | `&operand` | Return the shared answer shape |
@@ -337,7 +370,7 @@ In Rust, `set_partitions`, `partition_count`, `drop_partition`, and `partition_o
 | `^~operand` | Draw one result by probability and update every linked output |
 | `${*}` | Inspect the ordinary Concepts currently live in the engine |
 
-At the interactive CLI prompt and in the pangine.com workbench, `inspect operand` lists each linked possibility from most to least probable, with its evidence count, probability, and complete-row count, the sources behind that evidence with their signed weights and any composed or generalized rows marked, and all current top ties. `seed n` restarts the generator that `^~` draws from, `partitions n` and `drop partition k` divide remembered experience and lose a partition, and `help` prints the console reference. They are console commands, not `.pae` syntax.
+At the interactive CLI prompt and in the pangine.com workbench, `inspect operand` lists each linked possibility from most to least probable, with its evidence count, probability, and complete-row count, the sources behind that evidence with their signed weights and any composed, generalized, partial, or schema rows marked (plus `(novel)` when global backoff has single-count outcomes), and all current top ties. `consolidate {memory}` and `schemas {memory}` induce and list Level-1/Level-2 Concept schemas for one memory Percept, `seed n` restarts the generator that `^~` draws from, `partitions n` and `drop partition k` divide remembered experience and lose a partition, and `help` prints the console reference. They are console commands, not `.pae` syntax.
 
 More on pangine.com:
 
@@ -350,9 +383,9 @@ More on pangine.com:
 
 ## Current scope
 
-Pangine 1.1 includes the parser, canonical Concept graph, mutable Percepts, a read-only global view, remembered experience that can be divided among partition engines, structural questions, bounded graded completion with recursive answer respecialization, correlated answer rows, visible shared answers, immutable Rust Answer values, collapse, grouped input updates, a console that can run commands interactively or from a file, and a browser-local WebAssembly workbench.
+Pangine 2.0 includes the parser, canonical Concept graph (with distinct vocabulary, entity, and schema-variable Concepts), mutable Percepts, a read-only global view, remembered experience that can be divided among partition engines, structural questions, bounded graded completion with 1-to-1 entity bijection, connected partial matching, explicit BIC-pruned Level-1/Level-2 Concept schema consolidation, recursive answer respecialization, Good-Turing novelty probability and explicit-scope Kneser-Ney continuation weighting, correlated answer rows, visible shared answers, immutable Rust Answer values, collapse, grouped input updates, a console that can run commands interactively or from a file, and a browser-local WebAssembly workbench.
 
-Questions preserve complete rows and their source contributions. In Rust, `complete` and `complete_graded` return the rows `@` and `@~` produce, and the Answer API can branch, choose, sample, adjust, and inspect those answers, while the console exposes answer adjustment through `@+=` and `@-=` and source inspection through `inspect`.
+Questions preserve complete rows and their source contributions. In Rust, `complete`, `complete_graded`, `consolidate`, and `schemas` expose exact, graded, and schema-backed completion, and the Answer API can branch, choose, sample, adjust, inspect, and read open-world or context-continuation probabilities, while the console exposes answer adjustment through `@+=` and `@-=`, schema consolidation through `consolidate` and `schemas`, and source inspection through `inspect`.
 
 Relevance is a signed evidence count read as probabilities. `^` chooses the most probable value, and `^~` draws one by probability from a seeded generator. Persistence, partitions on other machines, automatic callbacks, broad language bindings, and a general LLM adapter are not implemented.
 

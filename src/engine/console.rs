@@ -1,6 +1,6 @@
 //! The interactive console, its help text, and diagnostic output lines.
 
-use super::{format::format_x_coefficient, CompletionGrade, ConceptId, ConceptKind, Pangine};
+use super::{format::format_x_coefficient, CompletionGrade, ConceptId, ConceptKind, Pangine, SchemaTier};
 use crate::Relevance;
 use std::io::{self, Write};
 
@@ -8,6 +8,8 @@ const DEBUG_CONSOLE_HELP: &str = "\
 Commands:
   help, h          Show this help
   inspect operand  Show linked values, their probabilities, and their sources
+  consolidate {m}  Induce Level-1 and Level-2 Concept schemas for memory {m}
+  schemas {m}      List the consolidated schemas cached for memory {m}
   seed n           Restart the generator that ^~ draws from at seed n
   partitions [n]   Show the partitions, or divide remembered experience among n
   drop partition k Lose partition k and the experience it holds
@@ -15,8 +17,12 @@ Commands:
 
 Concept syntax:
   []                         No Concept
-  [name]                     Named Concept
+  [name]                     Named vocabulary Concept
   [\"escaped text\"]           Named Concept with escaped text
+  <name>                     Entity Concept (matches 1-to-1 across cases)
+  <\"escaped text\">           Entity Concept with escaped text
+  <?name>                    Entity schema variable
+  [?name]                    Vocabulary schema variable
   {name}                     Percept reference
   {\"escaped text\"}           Percept reference with escaped text
   (expression)               Make one complete surrounding operand
@@ -118,7 +124,7 @@ impl Pangine {
         }
 
         let mut lines = Vec::new();
-        for possibility in possibilities {
+        for possibility in &possibilities {
             let marker = if possibility.is_top_tie() { '*' } else { ' ' };
             let rows = possibility.complete_rows();
             let row_label = if rows == 1 { "row" } else { "rows" };
@@ -145,16 +151,25 @@ impl Pangine {
                         .collect::<Vec<_>>();
                     alignments.sort();
                     alignments.dedup();
-                    (support.grade(), sources, support.weight().count(), alignments)
+                    let schema = support.schema().map(|schema| self.format_concept(schema, false));
+                    (support.grade(), sources, support.weight().count(), alignments, schema)
                 })
                 .collect::<Vec<_>>();
             support.sort();
 
-            for (grade, sources, weight, alignments) in support {
+            for (grade, sources, weight, alignments, schema) in support {
                 let label = match grade {
                     CompletionGrade::Exact => String::new(),
                     CompletionGrade::Composed => " composed".to_owned(),
+                    CompletionGrade::SchemaL1 { unmatched_clauses: 0, .. } => " via L1 schema".to_owned(),
+                    CompletionGrade::SchemaL1 { unmatched_clauses, .. } => format!(" via L1 schema ({unmatched_clauses} unmatched)"),
                     CompletionGrade::Generalized { distance } => format!(" at distance {distance}"),
+                    CompletionGrade::ConcretePartial { unmatched_rels, unmatched_clauses } => {
+                        format!(" partial ({unmatched_rels} rels, {unmatched_clauses} clauses unmatched)")
+                    }
+                    CompletionGrade::SchemaL2 { unmatched_clauses: 0, .. } => " via L2 schema".to_owned(),
+                    CompletionGrade::SchemaL2 { unmatched_clauses, .. } => format!(" via L2 schema ({unmatched_clauses} unmatched)"),
+                    CompletionGrade::GlobalBackoff => " from memory prior".to_owned(),
                 };
                 if let [(subject, source, _)] = sources.as_slice() {
                     lines.push(format!("      {weight:+}{label} from {subject}: {source}"));
@@ -164,10 +179,19 @@ impl Pangine {
                         lines.push(format!("        {subject}: {member}"));
                     }
                 }
+                if let Some(schema) = schema {
+                    lines.push(format!("        schema: {schema}"));
+                }
                 if !alignments.is_empty() {
                     let pairs = alignments.into_iter().map(|(question, case_value)| format!("{question}~{case_value}")).collect::<Vec<_>>().join(", ");
                     lines.push(format!("        aligned: {pairs}"));
                 }
+            }
+        }
+        let has_global_backoff = possibilities.iter().any(|p| p.support().iter().any(|s| s.grade() == CompletionGrade::GlobalBackoff));
+        if has_global_backoff {
+            if let Some(novel) = answer.novelty_probability(self).filter(|p| !p.is_zero()) {
+                lines.push(format!("    (novel), p={novel}"));
             }
         }
         Ok(lines)
@@ -223,8 +247,57 @@ impl Pangine {
         lines
     }
 
-    /// Runs one console command: `help` or `h`, `inspect operand`, `seed n`,
-    /// `partitions` or `partitions n`, or `drop partition k`.
+    fn debug_console_consolidate(&mut self, operand: &str) -> Result<Vec<String>, String> {
+        let percept = self.debug_console_memory_percept(operand, "consolidate")?;
+        let summary = self.consolidate(&percept).ok_or_else(|| "consolidate expects one mutable Percept memory".to_owned())?;
+        let name = self.format_concept(&percept, false);
+        Ok(vec![format!(
+            "  consolidated {name}: {} L1, {} L2 schemas from {} experiences ({} {})",
+            summary.level1_schemas(),
+            summary.level2_schemas(),
+            summary.concrete_experiences(),
+            summary.output_groups(),
+            if summary.output_groups() == 1 { "group" } else { "groups" }
+        )])
+    }
+
+    fn debug_console_schemas(&mut self, operand: &str) -> Result<Vec<String>, String> {
+        let percept = self.debug_console_memory_percept(operand, "schemas")?;
+        let schemas = self.schemas(&percept);
+        if schemas.is_empty() {
+            return Ok(vec!["  no schemas".to_owned()]);
+        }
+        let mut lines = Vec::with_capacity(schemas.len());
+        for schema in schemas {
+            let tier = match schema.tier() {
+                SchemaTier::Level1 => "L1",
+                SchemaTier::Level2 => "L2",
+            };
+            let mut outcomes = schema.outcome_support().iter().map(|(outcome, count)| (self.format_concept(outcome, false), *count)).collect::<Vec<_>>();
+            outcomes.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+            let breakdown = outcomes.into_iter().map(|(label, count)| format!("{label}:{count}")).collect::<Vec<_>>().join(", ");
+            let concept = self.format_concept(schema.concept(), false);
+            lines.push(format!("  [{tier} support={} ({breakdown})] {concept}", schema.total_support()));
+        }
+        Ok(lines)
+    }
+
+    fn debug_console_memory_percept(&mut self, operand: &str, command: &str) -> Result<ConceptId, String> {
+        let operand = operand.trim();
+        if operand.is_empty() {
+            return Err(format!("{command} expects one mutable Percept memory"));
+        }
+        let concept =
+            self.reference_concept(operand).map_err(|error| error.to_string())?.ok_or_else(|| format!("{command} expects one mutable Percept memory"))?;
+        if !self.is_mutable_percept(&concept) {
+            return Err(format!("{command} expects one mutable Percept memory"));
+        }
+        Ok(concept)
+    }
+
+    /// Runs one console command: `help` or `h`, `inspect operand`,
+    /// `consolidate {m}`, `schemas {m}`, `seed n`, `partitions` or
+    /// `partitions n`, or `drop partition k`.
     ///
     /// Returns the lines the command prints, or its message when it fails.
     /// Returns none when `line` is not a console command, so the caller can run
@@ -236,6 +309,12 @@ impl Pangine {
         }
         if let Some(operand) = debug_console_command_operand(line, "inspect") {
             return Some(self.debug_answer_inspection_lines(operand));
+        }
+        if let Some(operand) = debug_console_command_operand(line, "consolidate") {
+            return Some(self.debug_console_consolidate(operand));
+        }
+        if let Some(operand) = debug_console_command_operand(line, "schemas") {
+            return Some(self.debug_console_schemas(operand));
         }
         if let Some(operand) = debug_console_command_operand(line, "partitions") {
             return Some(self.debug_console_partitions(operand));
@@ -621,5 +700,26 @@ mod tests {
             ])
         );
         assert_eq!(pangine.debug_answer_inspection_lines("{missing}"), Err("operand is not part of one linked Answer".to_owned()));
+    }
+
+    #[test]
+    fn debug_console_consolidate_and_schemas_commands_work() {
+        let mut pangine = Pangine::new();
+        assert_eq!(pangine.debug_console_command("schemas {m}"), Some(Ok(vec!["  no schemas".to_owned()])));
+        assert!(matches!(pangine.debug_console_command("consolidate [not-a-percept]"), Some(Err(_))));
+
+        for i in 0..3 {
+            pangine.reference_concept(&format!("{{m}} ~= (<a{i}>->[edge]-><b{i}>)(<b{i}>->[edge]-><a{i}>)(<a{i}>->[role]->[loop])")).unwrap();
+            pangine.reference_concept(&format!("{{m}} ~= (<c{i}>->[edge]-><d{i}>)(<c{i}>->[role]->[chain])")).unwrap();
+        }
+        let summary_lines = pangine.debug_console_command("consolidate {m}").unwrap().expect("consolidate succeeds");
+        assert!(summary_lines[0].contains("consolidated {m}:"), "{summary_lines:?}");
+        let schema_lines = pangine.debug_console_command("schemas {m}").unwrap().expect("schemas list");
+        assert!(!schema_lines.is_empty() && schema_lines[0].contains("[L1 support="), "{schema_lines:?}");
+
+        pangine.reference_concept("{m} @~ (<q0>->[edge]-><q1>)(<q1>->[edge]-><q0>)(<q0>->[role]->{out})").unwrap();
+        let inspected = pangine.debug_answer_inspection_lines("{out}").expect("inspect schema answer");
+        assert!(inspected.iter().any(|line| line.contains("via L1 schema")), "{inspected:#?}");
+        assert!(inspected.iter().any(|line| line.contains("schema:")), "{inspected:#?}");
     }
 }

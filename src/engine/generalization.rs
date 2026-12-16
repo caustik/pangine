@@ -27,6 +27,7 @@ struct ClauseCandidate {
     evidence: CompletionEvidence,
     part_id: usize,
     differing: usize,
+    any_differed: bool,
     agreeing: bool,
     name_bindings: Vec<(usize, ConceptId)>,
     output_bindings: Vec<(usize, ConceptId)>,
@@ -43,13 +44,25 @@ struct AlignmentPlan<'a> {
     order: &'a [usize],
     suffix_min_differing: &'a [usize],
     suffix_can_agree: &'a [bool],
+    is_entity: &'a [bool],
     budget: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SearchState {
+    depth: usize,
+    differing: usize,
+    split_values: usize,
+    any_differed: bool,
+    agreeing: bool,
 }
 
 struct AlignmentSearch<'a> {
     plan: &'a AlignmentPlan<'a>,
     used_parts: Vec<bool>,
     name_counts: Vec<Vec<(ConceptId, usize)>>,
+    entity_forward: Vec<Option<(ConceptId, usize)>>,
+    entity_reverse: BTreeMap<ConceptId, (usize, usize)>,
     assigned_outputs: Vec<Option<ConceptId>>,
     chosen_by_clause: Vec<usize>,
     best_distance: Option<usize>,
@@ -64,6 +77,8 @@ impl<'a> AlignmentSearch<'a> {
             plan,
             used_parts: vec![false; part_count],
             name_counts: vec![Vec::new(); name_count],
+            entity_forward: vec![None; name_count],
+            entity_reverse: BTreeMap::new(),
             assigned_outputs: vec![None; output_count],
             chosen_by_clause: vec![0; plan.candidates.len()],
             best_distance: None,
@@ -94,32 +109,27 @@ impl<'a> AlignmentSearch<'a> {
         self.best_distance = limit;
         self.best_rows.clear();
         let mut found_exact = false;
-        self.dfs(0, 0, 0, false, initial_routes, &mut found_exact);
-        if self.budget_exceeded {
+        self.dfs(SearchState::default(), initial_routes, &mut found_exact);
+        if self.budget_exceeded || found_exact {
             self.best_distance = None;
-            self.best_rows.clear();
-            return true;
-        }
-        if found_exact {
-            self.best_distance = Some(0);
             self.best_rows.clear();
             return true;
         }
         !self.best_rows.is_empty()
     }
 
-    fn dfs(&mut self, depth: usize, differing: usize, split_values: usize, agreeing: bool, current_routes: &BTreeSet<CompletionRoute>, found_exact: &mut bool) {
+    fn dfs(&mut self, state: SearchState, current_routes: &BTreeSet<CompletionRoute>, found_exact: &mut bool) {
         if self.budget_exceeded || *found_exact {
             return;
         }
-        if depth == self.plan.order.len() {
-            if !agreeing {
+        if state.depth == self.plan.order.len() {
+            if !state.agreeing {
                 return;
             }
-            let distance = differing + split_values;
-            if distance == 0 {
+            let distance = state.differing + state.split_values;
+            if distance == 0 && !state.any_differed {
                 *found_exact = true;
-                self.best_distance = Some(0);
+                self.best_distance = None;
                 self.best_rows.clear();
                 return;
             }
@@ -143,10 +153,10 @@ impl<'a> AlignmentSearch<'a> {
         }
         self.steps += 1;
 
-        let clause_index = self.plan.order[depth];
+        let clause_index = self.plan.order[state.depth];
         let clause_candidates = &self.plan.candidates[clause_index];
-        let suffix_min = self.plan.suffix_min_differing[depth + 1];
-        let suffix_agree = self.plan.suffix_can_agree[depth + 1];
+        let suffix_min = self.plan.suffix_min_differing[state.depth + 1];
+        let suffix_agree = self.plan.suffix_can_agree[state.depth + 1];
 
         // Try candidates that avoid splitting already-bound question names
         // first so `best_distance` tightens immediately on connected graphs.
@@ -155,13 +165,16 @@ impl<'a> AlignmentSearch<'a> {
             if self.used_parts[candidate.part_id] {
                 continue;
             }
-            if !agreeing && !candidate.agreeing && !suffix_agree {
+            if !state.agreeing && !candidate.agreeing && !suffix_agree {
                 continue;
             }
-            if self.best_distance.is_some_and(|best| differing + candidate.differing + split_values + suffix_min > best) {
+            if self.best_distance.is_some_and(|best| state.differing + candidate.differing + state.split_values + suffix_min > best) {
                 continue;
             }
             if candidate.output_bindings.iter().any(|(output_index, value)| self.assigned_outputs[*output_index].as_ref().is_some_and(|bound| bound != value)) {
+                continue;
+            }
+            if !self.can_bind_entities(&candidate.name_bindings) {
                 continue;
             }
             let est_split = self.estimated_split_delta(&candidate.name_bindings);
@@ -182,10 +195,14 @@ impl<'a> AlignmentSearch<'a> {
             }
 
             let split_delta = self.push_name_bindings(&candidate.name_bindings);
-            let next_differing = differing + candidate.differing;
-            let next_split = split_values + split_delta;
-            let next_agreeing = agreeing || candidate.agreeing;
-            let pruned = (!next_agreeing && !suffix_agree) || self.best_distance.is_some_and(|best| next_differing + next_split + suffix_min > best);
+            let next = SearchState {
+                depth: state.depth + 1,
+                differing: state.differing + candidate.differing,
+                split_values: state.split_values + split_delta,
+                any_differed: state.any_differed || candidate.any_differed,
+                agreeing: state.agreeing || candidate.agreeing,
+            };
+            let pruned = (!next.agreeing && !suffix_agree) || self.best_distance.is_some_and(|best| next.differing + next.split_values + suffix_min > best);
 
             if !pruned {
                 self.used_parts[candidate.part_id] = true;
@@ -197,7 +214,7 @@ impl<'a> AlignmentSearch<'a> {
                     }
                 }
                 self.chosen_by_clause[clause_index] = candidate_index;
-                self.dfs(depth + 1, next_differing, next_split, next_agreeing, &next_routes, found_exact);
+                self.dfs(next, &next_routes, found_exact);
                 for output_index in set_outputs {
                     self.assigned_outputs[output_index] = None;
                 }
@@ -207,10 +224,35 @@ impl<'a> AlignmentSearch<'a> {
         }
     }
 
+    // Intra-clause entity consistency is pre-checked when candidates are built,
+    // so checking against the active forward and reverse maps enforces a strict
+    // 1-to-1 entity bijection across the whole alignment.
+    fn can_bind_entities(&self, bindings: &[(usize, ConceptId)]) -> bool {
+        for (name_id, value) in bindings {
+            if !self.plan.is_entity[*name_id] {
+                continue;
+            }
+            if let Some((existing, _)) = &self.entity_forward[*name_id] {
+                if existing != value {
+                    return false;
+                }
+            }
+            if let Some(&(owner, _)) = self.entity_reverse.get(value) {
+                if owner != *name_id {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn estimated_split_delta(&self, bindings: &[(usize, ConceptId)]) -> usize {
         bindings
             .iter()
             .filter(|(name_id, value)| {
+                if self.plan.is_entity[*name_id] {
+                    return false;
+                }
                 let seen = &self.name_counts[*name_id];
                 !seen.is_empty() && !seen.iter().any(|(existing, _)| existing == value)
             })
@@ -220,6 +262,14 @@ impl<'a> AlignmentSearch<'a> {
     fn push_name_bindings(&mut self, bindings: &[(usize, ConceptId)]) -> usize {
         let mut split_delta = 0;
         for (name_id, value) in bindings {
+            if self.plan.is_entity[*name_id] {
+                match &mut self.entity_forward[*name_id] {
+                    Some((_, count)) => *count += 1,
+                    slot => *slot = Some((value.clone(), 1)),
+                }
+                self.entity_reverse.entry(value.clone()).and_modify(|(_, count)| *count += 1).or_insert((*name_id, 1));
+                continue;
+            }
             let counts = &mut self.name_counts[*name_id];
             if let Some((_, count)) = counts.iter_mut().find(|(existing, _)| existing == value) {
                 *count += 1;
@@ -235,6 +285,21 @@ impl<'a> AlignmentSearch<'a> {
 
     fn pop_name_bindings(&mut self, bindings: &[(usize, ConceptId)]) {
         for (name_id, value) in bindings.iter().rev() {
+            if self.plan.is_entity[*name_id] {
+                if let Some((_, count)) = &mut self.entity_forward[*name_id] {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.entity_forward[*name_id] = None;
+                    }
+                }
+                if let Some((_, count)) = self.entity_reverse.get_mut(value) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.entity_reverse.remove(value);
+                    }
+                }
+                continue;
+            }
             let counts = &mut self.name_counts[*name_id];
             if let Some(position) = counts.iter().position(|(existing, _)| existing == value) {
                 counts[position].1 -= 1;
@@ -249,17 +314,17 @@ impl<'a> AlignmentSearch<'a> {
 impl Pangine {
     /// Returns the generalized completions of `question`.
     ///
-    /// Every name that fills an ordered position in the question becomes its
-    /// own hidden blank, and each remembered experience is searched alone
-    /// against that opened shape with bounded backtracking branch-and-bound,
-    /// requiring every clause to match a distinct part of the experience. A
-    /// match's distance counts the name occurrences that differ from the
-    /// question, plus one for each extra value that a name the question
-    /// repeats takes. An experience enters only at its smallest distance, only
-    /// when that distance is above zero, and only when it agrees with the
-    /// question on at least one name occurrence. Answer values map
-    /// unambiguously aligned case names back into the question's terms,
-    /// including inside structured Concepts.
+    /// Every vocabulary name and entity that fills an ordered position in the
+    /// question becomes its own hidden blank, and each remembered experience is
+    /// searched alone against that opened shape with bounded backtracking
+    /// branch-and-bound, requiring every clause to match a distinct part of the
+    /// experience. Question entities bind strictly 1-to-1 to case entities at
+    /// zero distance; question vocabulary names never bind to case entities and
+    /// count each differing occurrence plus each split value. An experience
+    /// enters only at its smallest distance, never when it already matches
+    /// literally, and only when it agrees with the question on at least one
+    /// occurrence. Answer values map unambiguously aligned case values back
+    /// into the question's terms, including inside structured Concepts.
     pub(super) fn generalized_completions(
         &mut self,
         question: &ConceptId,
@@ -284,11 +349,13 @@ impl Pangine {
         let output_ids = output_list.iter().enumerate().map(|(index, percept)| (percept.clone(), index)).collect::<BTreeMap<_, _>>();
 
         let mut distinct_names = Vec::new();
+        let mut is_entity = Vec::new();
         let mut name_ids = BTreeMap::new();
         let mut occurrence_by_blank = BTreeMap::new();
         for occurrence in &occurrences {
             let name_id = *name_ids.entry(occurrence.name.clone()).or_insert_with(|| {
                 let id = distinct_names.len();
+                is_entity.push(matches!(occurrence.name.0.kind, ConceptKind::Entity(_)));
                 distinct_names.push(occurrence.name.clone());
                 id
             });
@@ -366,13 +433,34 @@ impl Pangine {
                     };
 
                     let mut differing = 0;
+                    let mut any_differed = false;
                     let mut agreeing = false;
+                    let mut clause_entity_forward = Vec::<(usize, &ConceptId)>::new();
+                    let mut valid_kinds_and_entities = true;
                     for (name_id, bound) in &name_bindings {
+                        let bound_is_entity = matches!(bound.0.kind, ConceptKind::Entity(_));
+                        if is_entity[*name_id] != bound_is_entity {
+                            valid_kinds_and_entities = false;
+                            break;
+                        }
+                        if bound_is_entity {
+                            if clause_entity_forward.iter().any(|(seen_id, seen_value)| (*seen_id == *name_id) != (*seen_value == bound)) {
+                                valid_kinds_and_entities = false;
+                                break;
+                            }
+                            clause_entity_forward.push((*name_id, bound));
+                        }
                         if bound == &distinct_names[*name_id] {
                             agreeing = true;
                         } else {
-                            differing += 1;
+                            any_differed = true;
+                            if !bound_is_entity {
+                                differing += 1;
+                            }
                         }
+                    }
+                    if !valid_kinds_and_entities {
+                        continue;
                     }
                     any_can_agree |= agreeing;
 
@@ -389,7 +477,7 @@ impl Pangine {
                         .collect::<Vec<_>>();
                     candidates.push((
                         (differing, !agreeing, matched_spelling, binding_key),
-                        ClauseCandidate { evidence: fragment, part_id, differing, agreeing, name_bindings, output_bindings, routes },
+                        ClauseCandidate { evidence: fragment, part_id, differing, any_differed, agreeing, name_bindings, output_bindings, routes },
                     ));
                 }
 
@@ -421,6 +509,7 @@ impl Pangine {
                 order: &order,
                 suffix_min_differing: &suffix_min_differing,
                 suffix_can_agree: &suffix_can_agree,
+                is_entity: &is_entity,
                 budget,
             };
             let mut search = AlignmentSearch::new(&plan, part_ids.len(), distinct_names.len(), output_list.len());
@@ -430,7 +519,7 @@ impl Pangine {
                 skipped_sources.insert(source.concept);
                 continue;
             }
-            let Some(distance) = search.best_distance.filter(|distance| *distance > 0) else {
+            let Some(distance) = search.best_distance.filter(|_| !search.best_rows.is_empty()) else {
                 continue;
             };
 
@@ -476,7 +565,7 @@ impl Pangine {
         next_blank: &mut usize,
     ) -> Option<ConceptId> {
         match &concept.0.kind {
-            ConceptKind::Named(_) if ordered_position => {
+            ConceptKind::Named(_) | ConceptKind::Entity(_) if ordered_position => {
                 let blank = self.hidden_blank(reserved, next_blank);
                 occurrences.push(NameOccurrence { blank: blank.clone(), name: concept.clone() });
                 Some(blank)
@@ -497,7 +586,9 @@ impl Pangine {
                 }
                 self.reference_map(&opened)
             }
-            ConceptKind::Named(_) | ConceptKind::Percept { .. } => Some(concept.clone()),
+            ConceptKind::Named(_) | ConceptKind::Entity(_) | ConceptKind::EntityVar(_) | ConceptKind::VocabVar(_) | ConceptKind::Percept { .. } => {
+                Some(concept.clone())
+            }
         }
     }
 
@@ -513,7 +604,7 @@ impl Pangine {
 
     /// Maps unambiguously aligned case values back into the question's terms,
     /// recursively inside structured Concepts.
-    fn respecialize_concept(&mut self, value: &ConceptId, reverse_map: &BTreeMap<ConceptId, ConceptId>) -> ConceptId {
+    pub(super) fn respecialize_concept(&mut self, value: &ConceptId, reverse_map: &BTreeMap<ConceptId, ConceptId>) -> ConceptId {
         if reverse_map.is_empty() {
             return value.clone();
         }
@@ -556,7 +647,9 @@ impl Pangine {
                 }
                 self.reference_map(&map).unwrap_or_else(|| value.clone())
             }
-            ConceptKind::Named(_) | ConceptKind::Percept { .. } => value.clone(),
+            ConceptKind::Named(_) | ConceptKind::Entity(_) | ConceptKind::EntityVar(_) | ConceptKind::VocabVar(_) | ConceptKind::Percept { .. } => {
+                value.clone()
+            }
         }
     }
 }
@@ -669,39 +762,71 @@ mod tests {
         let mut completions = Vec::new();
         for experience in experiences.into_values() {
             let mut closest: Option<(usize, Vec<Completion>)> = None;
+            let mut found_exact = false;
             for row in pangine.complete_question_snapshot(&opened, &experience, false).completions {
                 let mut parts = BTreeSet::new();
                 if !row.evidence().iter().all(|fragment| parts.insert(fragment.matched())) {
                     continue;
                 }
                 let mut differing = 0;
+                let mut any_differed = false;
                 let mut agreeing = false;
                 let mut values = BTreeMap::<ConceptId, BTreeSet<ConceptId>>::new();
+                let mut entity_forward = BTreeMap::<ConceptId, ConceptId>::new();
+                let mut entity_reverse = BTreeMap::<ConceptId, ConceptId>::new();
                 let mut ok = true;
                 for occurrence in &occurrences {
                     let Some(bound) = row.binding(&occurrence.blank) else {
                         ok = false;
                         break;
                     };
+                    let occ_is_entity = matches!(occurrence.name.0.kind, ConceptKind::Entity(_));
+                    let bound_is_entity = matches!(bound.0.kind, ConceptKind::Entity(_));
+                    if occ_is_entity != bound_is_entity {
+                        ok = false;
+                        break;
+                    }
+                    if occ_is_entity {
+                        if entity_forward.get(&occurrence.name).is_some_and(|existing| existing != bound)
+                            || entity_reverse.get(bound).is_some_and(|existing| existing != &occurrence.name)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        entity_forward.insert(occurrence.name.clone(), bound.clone());
+                        entity_reverse.insert(bound.clone(), occurrence.name.clone());
+                    }
                     if bound == &occurrence.name {
                         agreeing = true;
                     } else {
-                        differing += 1;
+                        any_differed = true;
+                        if !occ_is_entity {
+                            differing += 1;
+                        }
                     }
                     values.entry(occurrence.name.clone()).or_default().insert(bound.clone());
                 }
                 if !ok || !agreeing {
                     continue;
                 }
-                let split_values = values.values().map(|set| set.len() - 1).sum::<usize>();
+                let split_values =
+                    values.iter().filter(|(name, _)| !matches!(name.0.kind, ConceptKind::Entity(_))).map(|(_, set)| set.len() - 1).sum::<usize>();
                 let distance = differing + split_values;
+                if distance == 0 && !any_differed {
+                    found_exact = true;
+                    closest = None;
+                    break;
+                }
                 match &mut closest {
                     Some((best, rows)) if distance == *best => rows.push(row),
                     Some((best, _)) if distance > *best => {}
                     _ => closest = Some((distance, vec![row])),
                 }
             }
-            if let Some((distance, rows)) = closest.filter(|(distance, _)| *distance > 0) {
+            if found_exact {
+                continue;
+            }
+            if let Some((distance, rows)) = closest {
                 for row in rows {
                     let mut values_by_name = BTreeMap::<ConceptId, BTreeSet<ConceptId>>::new();
                     for occurrence in &occurrences {
@@ -779,5 +904,60 @@ mod tests {
             }
         }
         assert!(total_rows > 100, "generated cases should exercise many generalized rows: {total_rows}");
+    }
+
+    #[test]
+    fn branch_and_bound_matches_brute_force_on_mixed_entity_and_vocab_cases() {
+        const ENTITIES: [&str; 6] = ["<e0>", "<e1>", "<e2>", "<e3>", "<e4>", "<e5>"];
+        const MIXED_TERMS: [&str; 8] = ["<e0>", "<e1>", "<e2>", "<e3>", "<e4>", "<e5>", "[v0]", "[v1]"];
+        const RELATIONS: [&str; 3] = ["[r1]", "[r2]", "[r3]"];
+        let mut total_rows = 0;
+        let mut zero_distance_rows = 0;
+
+        for seed in 0..48 {
+            let mut rng = Rng::new(seed + 0xE271);
+            let mut pangine = Pangine::new();
+            for _ in 0..6 {
+                let clause_count = 2 + rng.below(3);
+                let clauses = (0..clause_count)
+                    .map(|_| {
+                        let left = MIXED_TERMS[rng.below(MIXED_TERMS.len())];
+                        let rel = RELATIONS[rng.below(RELATIONS.len())];
+                        let right = MIXED_TERMS[rng.below(MIXED_TERMS.len())];
+                        format!("({left}->{rel}->{right})")
+                    })
+                    .collect::<String>();
+                pangine.reference_concept(&format!("{{memory}} ~= {clauses}")).unwrap();
+            }
+
+            let memory = pangine.reference_percept("memory");
+            for _ in 0..4 {
+                let clause_count = 2 + rng.below(2);
+                let clauses = (0..clause_count)
+                    .map(|index| {
+                        let left = if index == 0 { ENTITIES[rng.below(ENTITIES.len())] } else { MIXED_TERMS[rng.below(MIXED_TERMS.len())] };
+                        let rel = RELATIONS[rng.below(RELATIONS.len())];
+                        if index == clause_count - 1 {
+                            format!("({left}->{rel}->{{out}})")
+                        } else {
+                            let right = MIXED_TERMS[rng.below(MIXED_TERMS.len())];
+                            format!("({left}->{rel}->{right})")
+                        }
+                    })
+                    .collect::<String>();
+                let question = pangine.reference_concept(&clauses).unwrap().unwrap();
+                let mut fast =
+                    pangine.generalized_completions(&question, |engine, opened| engine.question_snapshot(std::slice::from_ref(&memory), opened)).unwrap();
+                assert!(fast.skipped_sources.is_empty(), "seed {seed}: {clauses}");
+                fast.completions.sort();
+                fast.completions.dedup();
+                let expected = brute_force_generalized(&mut pangine, &memory, &question);
+                assert!(fast.completions == expected, "seed {seed}: {clauses}");
+                total_rows += expected.len();
+                zero_distance_rows += expected.iter().filter(|row| row.grade() == CompletionGrade::Generalized { distance: 0 }).count();
+            }
+        }
+        assert!(total_rows > 100, "mixed entity cases should exercise many generalized rows: {total_rows}");
+        assert!(zero_distance_rows > 20, "mixed entity cases should exercise distance-0 entity isomorphisms: {zero_distance_rows}");
     }
 }

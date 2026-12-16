@@ -1,5 +1,7 @@
 use super::concept_answer::PartialAnswer;
-use super::interpolation::{displayed_shares, interpolated_probabilities, summed_probabilities, Probability};
+use super::interpolation::{
+    displayed_shares, interpolated_continuation, interpolated_open_world, interpolated_probabilities, summed_probabilities, ContinuationLevel, Probability,
+};
 use super::{
     choice::Choice, CompletionProjectionSupport, CompletionSupport, ConceptId, ConceptKind, ConceptMap, DerivationKey, Pangine, ProjectionAssignment,
     QuestionSelector, QuestionSource, QuestionSourceView,
@@ -398,13 +400,14 @@ pub(super) struct CompletionAdjustment {
     pub(super) factor: Relevance,
     pub(super) evidence: Vec<CompletionEvidence>,
     pub(super) alignments: Vec<CompletionAlignment>,
+    pub(super) schema: Option<ConceptId>,
 }
 
 /// How closely a completion answers the question as asked.
 ///
 /// Grades are ordered from the most exact to the most general, and a graded
 /// answer interpolates its probabilities down that order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompletionGrade {
     /// One experience proves the question, or experiences are joined through
     /// a blank the question shares. This is every completion `@` returns.
@@ -412,23 +415,93 @@ pub enum CompletionGrade {
     /// Clause groups that share no blank were proven by separate experiences,
     /// which only a graded question allows.
     Composed,
+    /// A consolidated Level-1 Concept schema (literal relations, entity
+    /// variables or BIC-verified concrete entities) matches the question with
+    /// an intact relational skeleton.
+    SchemaL1 {
+        /// Number of matched binary entity-entity relational edges.
+        matched_rels: usize,
+        /// Number of schema premise clauses left unmatched (unary attributes).
+        unmatched_clauses: usize,
+        /// Total number of schema premise clauses matched.
+        matched_clauses: usize,
+        /// Number of distinct concrete experiences supporting this schema.
+        support: usize,
+    },
     /// One remembered experience matches the question's shape while some of
-    /// its names differ. The distance counts each name occurrence that differs
-    /// from the question, plus one for each extra value that a name the
-    /// question repeats takes.
+    /// its names or entities differ. The distance counts each vocabulary name
+    /// occurrence that differs from the question, plus one for each extra
+    /// value that a repeated vocabulary name takes.
     Generalized {
         /// How far the experience is from the question as asked.
         distance: usize,
     },
+    /// One remembered experience partially matches an anchored multi-clause
+    /// entity question via connected maximum common subgraph under 1-to-1
+    /// entity bijection and literal vocabulary match.
+    ConcretePartial {
+        /// Binary relational clauses in the query left unmatched.
+        unmatched_rels: usize,
+        /// Total premise clauses in the query left unmatched.
+        unmatched_clauses: usize,
+    },
+    /// A consolidated Level-2 Concept schema (entity variables and relation
+    /// variables) matches the question with an intact relational skeleton.
+    SchemaL2 {
+        /// Number of matched binary entity-entity relational edges.
+        matched_rels: usize,
+        /// Number of schema premise clauses left unmatched (unary attributes).
+        unmatched_clauses: usize,
+        /// Total number of schema premise clauses matched.
+        matched_clauses: usize,
+        /// Number of distinct concrete experiences supporting this schema.
+        support: usize,
+    },
+    /// Coarsest memory backoff supplying the base empirical distribution over
+    /// outcomes for Witten-Bell interpolation.
+    GlobalBackoff,
 }
 
 impl CompletionGrade {
+    fn sort_key(self) -> (u8, usize, std::cmp::Reverse<usize>, usize, std::cmp::Reverse<usize>, usize) {
+        use std::cmp::Reverse;
+        match self {
+            Self::Exact => (0, 0, Reverse(0), 0, Reverse(0), 0),
+            Self::Composed => (1, 0, Reverse(0), 0, Reverse(0), 0),
+            Self::SchemaL1 { matched_rels, unmatched_clauses, matched_clauses, support } => {
+                (2, 0, Reverse(matched_rels), unmatched_clauses, Reverse(matched_clauses), support)
+            }
+            Self::Generalized { distance } => (3, distance, Reverse(0), 0, Reverse(0), 0),
+            Self::ConcretePartial { unmatched_rels, unmatched_clauses } => (4, unmatched_rels, Reverse(0), unmatched_clauses, Reverse(0), 0),
+            Self::SchemaL2 { matched_rels, unmatched_clauses, matched_clauses, support } => {
+                (5, 0, Reverse(matched_rels), unmatched_clauses, Reverse(matched_clauses), support)
+            }
+            Self::GlobalBackoff => (6, 0, Reverse(0), 0, Reverse(0), 0),
+        }
+    }
+
     /// Returns the grade of a row joined from rows of these two grades.
     pub(super) fn joined(self, other: Self) -> Self {
         match (self, other) {
             (Self::Generalized { distance: left }, Self::Generalized { distance: right }) => Self::Generalized { distance: left.saturating_add(right) },
+            (
+                Self::ConcretePartial { unmatched_rels: left_rels, unmatched_clauses: left_clauses },
+                Self::ConcretePartial { unmatched_rels: right_rels, unmatched_clauses: right_clauses },
+            ) => Self::ConcretePartial { unmatched_rels: left_rels.saturating_add(right_rels), unmatched_clauses: left_clauses.saturating_add(right_clauses) },
             _ => self.max(other),
         }
+    }
+}
+
+impl Ord for CompletionGrade {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for CompletionGrade {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -443,6 +516,7 @@ pub struct Completion {
     adjustments: Vec<CompletionAdjustment>,
     grade: CompletionGrade,
     alignments: Vec<CompletionAlignment>,
+    schema: Option<ConceptId>,
 }
 
 impl Completion {
@@ -455,7 +529,12 @@ impl Completion {
     ) -> Self {
         alignments.sort();
         alignments.dedup();
-        Self { assignment, evidence, adjustments, grade, alignments }
+        Self { assignment, evidence, adjustments, grade, alignments, schema: None }
+    }
+
+    pub(super) fn with_schema(mut self, schema: Option<ConceptId>) -> Self {
+        self.schema = schema;
+        self
     }
 
     /// Returns the value assigned to `percept` in this completion.
@@ -489,6 +568,12 @@ impl Completion {
         &self.alignments
     }
 
+    /// Returns the consolidated schema Concept that produced this completion,
+    /// when it matched via a Level-1 or Level-2 schema.
+    pub fn schema(&self) -> Option<&ConceptId> {
+        self.schema.as_ref()
+    }
+
     /// Returns the derivations imported by answer adjustment.
     pub(super) fn adjustments(&self) -> &[CompletionAdjustment] {
         &self.adjustments
@@ -497,9 +582,11 @@ impl Completion {
     /// Iterates over this completion's derivations with their grades: its own
     /// proof at the row's grade with the default factor, then every imported
     /// adjustment at the grade it was proven at with its signed factor.
-    pub(super) fn derivations(&self) -> impl Iterator<Item = (CompletionGrade, Relevance, &[CompletionEvidence], &[CompletionAlignment])> {
-        std::iter::once((self.grade, Relevance::DEFAULT, self.evidence.as_slice(), self.alignments.as_slice())).chain(
-            self.adjustments.iter().map(|adjustment| (adjustment.grade, adjustment.factor, adjustment.evidence.as_slice(), adjustment.alignments.as_slice())),
+    pub(super) fn derivations(&self) -> impl Iterator<Item = (CompletionGrade, Relevance, &[CompletionEvidence], &[CompletionAlignment], Option<&ConceptId>)> {
+        std::iter::once((self.grade, Relevance::DEFAULT, self.evidence.as_slice(), self.alignments.as_slice(), self.schema.as_ref())).chain(
+            self.adjustments.iter().map(|adjustment| {
+                (adjustment.grade, adjustment.factor, adjustment.evidence.as_slice(), adjustment.alignments.as_slice(), adjustment.schema.as_ref())
+            }),
         )
     }
 
@@ -621,11 +708,58 @@ impl Pangine {
     // Otherwise this engine answers as the only partition: it maps the
     // question over its own experience and reduces that one partial answer.
     fn complete_percepts(&mut self, sources: &[ConceptId], question: &ConceptId, graded: bool) -> Option<CompletionResult> {
+        if graded && sources.iter().any(|source| self.percept_schemas.contains_key(&source.index())) {
+            return self.complete_percepts_with_schemas(sources, question);
+        }
         if self.selects_partitioned_memory(sources) {
             return self.complete_partitioned(sources, question, graded);
         }
         let part = self.partial_answer(sources, question, graded)?;
         self.reduce_partial_answers(question, [part], graded)
+    }
+
+    // When any queried memory has consolidated schemas, compute exact/composed
+    // matches first, apply relational-skeleton-intact schema matching (`M6`)
+    // deduplicated against exact sources, and fall back to concrete `M4`/`M3`
+    // only for memories not covered by any matching schema.
+    fn complete_percepts_with_schemas(&mut self, sources: &[ConceptId], question: &ConceptId) -> Option<CompletionResult> {
+        if !self.valid_question_sources(sources, question) {
+            return None;
+        }
+        let mut result = if self.selects_partitioned_memory(sources) {
+            self.complete_partitioned_exact_and_composed(sources, question)?
+        } else {
+            let part = self.partial_answer(sources, question, false)?;
+            self.reduce_partial_answers(question, [part], true)?
+        };
+
+        let exact_sources: BTreeSet<QuestionSource> = result
+            .completions
+            .iter()
+            .filter(|completion| completion.grade == CompletionGrade::Exact)
+            .flat_map(|completion| completion.evidence.iter().map(|fragment| fragment.question_source().clone()))
+            .collect();
+
+        let (schema_rows, covered_percepts) = self.schema_completions(sources, question, &exact_sources).unwrap_or_default();
+        let uncovered: Vec<ConceptId> = sources.iter().filter(|source| !covered_percepts.contains(*source)).cloned().collect();
+        if !uncovered.is_empty() {
+            let fallback = if self.selects_partitioned_memory(&uncovered) {
+                self.complete_partitioned(&uncovered, question, true)?
+            } else {
+                let part = self.partial_answer(&uncovered, question, true)?;
+                self.reduce_partial_answers(question, [part], true)?
+            };
+            let fallback_gen =
+                fallback.completions.into_iter().filter(|completion| !matches!(completion.grade, CompletionGrade::Exact | CompletionGrade::Composed)).collect();
+            result.add_completions(fallback_gen);
+            result.skipped_generalizations.extend(fallback.skipped_generalizations);
+            result.skipped_generalizations.sort();
+            result.skipped_generalizations.dedup();
+        }
+        if !schema_rows.is_empty() {
+            result.add_completions(schema_rows);
+        }
+        Some(result)
     }
 
     // The complete subject is treated as one source Concept with default
@@ -636,7 +770,8 @@ impl Pangine {
             return None;
         }
 
-        let part = self.partial_answer_over(question, graded, |pangine, question| pangine.subject_question_snapshot(subject, question))?;
+        let concrete = vec![QuestionSource::from_subject(subject.clone())];
+        let part = self.partial_answer_over(question, graded, &concrete, |pangine, question| pangine.subject_question_snapshot(subject, question))?;
         self.reduce_partial_answers(question, [part], graded)
     }
 
@@ -648,7 +783,20 @@ impl Pangine {
             return None;
         }
 
-        self.partial_answer_over(question, graded, |pangine, question| pangine.question_snapshot(sources, question))
+        let concrete = if graded { self.collect_concrete_sources(sources) } else { Vec::new() };
+        self.partial_answer_over(question, graded, &concrete, |pangine, question| pangine.question_snapshot(sources, question))
+    }
+
+    fn collect_concrete_sources(&self, sources: &[ConceptId]) -> Vec<QuestionSource> {
+        let mut concrete = Vec::new();
+        for percept in sources {
+            if let Some(subconcepts) = self.question_source_map(percept) {
+                for (concept, relevance) in subconcepts {
+                    concrete.push(QuestionSource::from_percept(percept.clone(), concept, relevance));
+                }
+            }
+        }
+        concrete
     }
 
     // A question selects one or more distinct Percepts of this engine.
@@ -666,6 +814,7 @@ impl Pangine {
         &mut self,
         question: &ConceptId,
         graded: bool,
+        concrete_sources: &[QuestionSource],
         snapshot: impl Fn(&mut Self, &ConceptId) -> super::QuestionSnapshot,
     ) -> Option<PartialAnswer> {
         let clauses = question_clauses(question);
@@ -676,8 +825,13 @@ impl Pangine {
             evidence.extend(self.clause_evidence(clause, &question_snapshot, &shared_percepts));
         }
         let (generalized, skipped_generalizations) = if graded {
-            let result = self.generalized_completions(question, snapshot)?;
-            (result.completions.into_iter().collect(), result.skipped_sources)
+            if let Some(query) = self.extract_anchored_query(question) {
+                let rows = self.partial_entity_completions(&query, question, concrete_sources);
+                (rows.into_iter().collect(), BTreeSet::new())
+            } else {
+                let result = self.generalized_completions(question, snapshot)?;
+                (result.completions.into_iter().collect(), result.skipped_sources)
+            }
         } else {
             (BTreeSet::new(), BTreeSet::new())
         };
@@ -699,8 +853,9 @@ impl Pangine {
         }
 
         let merged = parts.into_iter().fold(PartialAnswer::default(), PartialAnswer::merge);
+        let allow_composed = graded && self.extract_anchored_query(question).is_none();
         let products =
-            join_clauses(&question_clauses(question), |clause| merged.evidence.iter().filter(|fragment| fragment.clause() == clause).cloned().collect());
+            join_question_clauses(question, |clause| merged.evidence.iter().filter(|fragment| fragment.clause() == clause).cloned().collect(), allow_composed);
         let mut result = self.graded_result(question, products, graded);
         if graded {
             result.add_completions(merged.generalized.into_iter().collect());
@@ -715,7 +870,8 @@ impl Pangine {
     pub(super) fn complete_question_snapshot(&mut self, question: &ConceptId, snapshot: &super::QuestionSnapshot, graded: bool) -> CompletionResult {
         let clauses = question_clauses(question);
         let shared_percepts = self.shared_clause_percepts(&clauses);
-        let products = join_clauses(&clauses, |clause| self.clause_evidence(clause, snapshot, &shared_percepts));
+        let allow_composed = graded && self.extract_anchored_query(question).is_none();
+        let products = join_question_clauses(question, |clause| self.clause_evidence(clause, snapshot, &shared_percepts), allow_composed);
         self.graded_result(question, products, graded)
     }
 
@@ -801,8 +957,9 @@ impl Pangine {
                     continue;
                 };
                 let mut adjustments = BTreeSet::new();
-                for (left_index, (left_grade, left_factor, left_evidence, left_alignments)) in left_completion.derivations().enumerate() {
-                    for (right_index, (right_grade, right_factor, right_evidence, right_alignments)) in right_completion.derivations().enumerate() {
+                for (left_index, (left_grade, left_factor, left_evidence, left_alignments, left_schema)) in left_completion.derivations().enumerate() {
+                    for (right_index, (right_grade, right_factor, right_evidence, right_alignments, right_schema)) in right_completion.derivations().enumerate()
+                    {
                         if left_index == 0 && right_index == 0 {
                             continue;
                         }
@@ -811,12 +968,14 @@ impl Pangine {
                         };
                         let grade = left_grade.joined(right_grade);
                         let alignments = merged_alignments(left_alignments, right_alignments);
-                        adjustments.insert(CompletionAdjustment { grade, factor: left_factor.checked_mul(right_factor)?, evidence, alignments });
+                        let schema = left_schema.or(right_schema).cloned();
+                        adjustments.insert(CompletionAdjustment { grade, factor: left_factor.checked_mul(right_factor)?, evidence, alignments, schema });
                     }
                 }
                 let grade = left_completion.grade.joined(right_completion.grade);
                 let alignments = merged_alignments(&left_completion.alignments, &right_completion.alignments);
-                completions.insert(Completion { assignment, evidence, adjustments: adjustments.into_iter().collect(), grade, alignments });
+                let schema = left_completion.schema.clone().or_else(|| right_completion.schema.clone());
+                completions.insert(Completion { assignment, evidence, adjustments: adjustments.into_iter().collect(), grade, alignments, schema });
             }
         }
         Some(CompletionResult { question: question.clone(), completions: completions.into_iter().collect(), skipped_generalizations: Vec::new() })
@@ -858,12 +1017,13 @@ impl Pangine {
             let mut adjusted = target_completion.clone();
 
             for (_, adjustment_completion) in adjustment_candidates.iter().filter(|(candidate, _)| *candidate == target_candidate) {
-                for (grade, derivation_factor, evidence, alignments) in adjustment_completion.derivations() {
+                for (grade, derivation_factor, evidence, alignments, schema) in adjustment_completion.derivations() {
                     adjusted.adjustments.push(CompletionAdjustment {
                         grade,
                         factor: factor.checked_mul(derivation_factor)?,
                         evidence: evidence.to_vec(),
                         alignments: alignments.to_vec(),
+                        schema: schema.cloned(),
                     });
                 }
             }
@@ -920,7 +1080,7 @@ impl Pangine {
         for completion in &result.completions {
             let candidate = value(self, completion)?;
             let candidate_support = support.entry(candidate).or_default();
-            for (grade, factor, evidence, _) in completion.derivations() {
+            for (grade, factor, evidence, _, _) in completion.derivations() {
                 let sources = evidence.iter().map(|fragment| fragment.question_source().clone()).collect::<BTreeSet<_>>();
                 if !weighed.insert((&completion.assignment, grade, factor, sources.clone())) {
                     continue;
@@ -933,25 +1093,26 @@ impl Pangine {
         Some(support)
     }
 
-    /// Collects the generalized name alignments behind every projected
-    /// derivation key without altering weights or source deduplication.
-    pub(super) fn completion_projection_alignments(
-        &mut self,
-        result: &CompletionResult,
-        template: &ConceptId,
-    ) -> Option<BTreeMap<(ConceptId, DerivationKey), Vec<CompletionAlignment>>> {
-        let mut grouped = BTreeMap::<(ConceptId, DerivationKey), BTreeSet<CompletionAlignment>>::new();
+    /// Collects the generalized name alignments and optional schema Concept
+    /// behind every projected derivation key without altering weights or source
+    /// deduplication.
+    pub(super) fn completion_projection_metadata(&mut self, result: &CompletionResult, template: &ConceptId) -> Option<ProjectionMetadata> {
+        let mut grouped = BTreeMap::<(ConceptId, DerivationKey), (BTreeSet<CompletionAlignment>, Option<ConceptId>)>::new();
         for completion in &result.completions {
             let candidate = self.instantiate_completion_inner(template, &completion.assignment)?;
-            for (grade, factor, evidence, alignments) in completion.derivations() {
-                if alignments.is_empty() {
+            for (grade, factor, evidence, alignments, schema) in completion.derivations() {
+                if alignments.is_empty() && schema.is_none() {
                     continue;
                 }
                 let sources = evidence.iter().map(|fragment| fragment.question_source().clone()).collect::<BTreeSet<_>>();
-                grouped.entry((candidate.clone(), (grade, factor, sources))).or_default().extend(alignments.iter().cloned());
+                let entry = grouped.entry((candidate.clone(), (grade, factor, sources))).or_default();
+                entry.0.extend(alignments.iter().cloned());
+                if entry.1.is_none() {
+                    entry.1 = schema.cloned();
+                }
             }
         }
-        Some(grouped.into_iter().map(|(key, alignments)| (key, alignments.into_iter().collect())).collect())
+        Some(grouped.into_iter().map(|(key, (alignments, schema))| (key, (alignments.into_iter().collect(), schema))).collect())
     }
 
     /// Reads each projected value's probability. An exact answer reads plain
@@ -970,6 +1131,115 @@ impl Pangine {
             projected.entry(value).or_default().push(probability);
         }
         summed_probabilities(&projected)
+    }
+
+    /// Reads each projected value's open-world probability together with the
+    /// Good-Turing novelty probability reserved for an unseen outcome.
+    pub(super) fn open_world_projection_probabilities(
+        &mut self,
+        result: &CompletionResult,
+        template: &ConceptId,
+    ) -> Option<(BTreeMap<ConceptId, Probability>, Probability)> {
+        if result.completions.iter().all(Completion::is_exact) {
+            return interpolated_open_world(&self.completion_projection_support(result, template)?);
+        }
+        let rows = self.completion_support_by(result, |_, completion| Some(completion.assignment.clone()))?;
+        let (row_seen, novel) = interpolated_open_world(&rows)?;
+        let mut projected = BTreeMap::<ConceptId, Vec<Probability>>::new();
+        for (assignment, probability) in row_seen {
+            let value = self.instantiate_completion_inner(template, &assignment)?;
+            projected.entry(value).or_default().push(probability);
+        }
+        Some((summed_probabilities(&projected)?, novel))
+    }
+
+    /// Reads each projected value's probability using explicit-scope
+    /// Kneser-Ney normalized continuation weighting over `context_entity`.
+    pub(super) fn continuation_projection_probabilities(
+        &mut self,
+        result: &CompletionResult,
+        template: &ConceptId,
+        context_entity: &ConceptId,
+    ) -> Option<BTreeMap<ConceptId, Probability>> {
+        self.get_entity(context_entity)?;
+        let mut same_by_grade = BTreeMap::<CompletionGrade, BTreeMap<ConceptId, i128>>::new();
+        let mut cross_by_grade = BTreeMap::<CompletionGrade, BTreeMap<ConceptId, BTreeMap<ConceptId, i128>>>::new();
+        let mut backoff = BTreeMap::<ConceptId, i128>::new();
+        let mut weighed = BTreeSet::new();
+
+        for completion in &result.completions {
+            let candidate = self.instantiate_completion_inner(template, &completion.assignment)?;
+            for (grade, factor, evidence, alignments, _) in completion.derivations() {
+                let sources = evidence.iter().map(|fragment| fragment.question_source().clone()).collect::<BTreeSet<_>>();
+                if !weighed.insert((&completion.assignment, grade, factor, sources.clone())) {
+                    continue;
+                }
+                let weight = sources.iter().try_fold(factor, |weight, source| weight.checked_mul(source.relevance))?;
+                let count = i128::from(weight.count());
+                if count <= 0 {
+                    continue;
+                }
+                if grade == CompletionGrade::GlobalBackoff {
+                    let entry = backoff.entry(candidate.clone()).or_insert(0);
+                    *entry = entry.checked_add(count)?;
+                } else if let Some(substituted_context) =
+                    alignments.iter().find(|alignment| alignment.question() == context_entity).map(CompletionAlignment::case_value)
+                {
+                    let entry = cross_by_grade.entry(grade).or_default().entry(substituted_context.clone()).or_default().entry(candidate.clone()).or_insert(0);
+                    *entry = entry.checked_add(count)?;
+                } else {
+                    let same_entry = same_by_grade.entry(grade).or_default().entry(candidate.clone()).or_insert(0);
+                    *same_entry = same_entry.checked_add(count)?;
+                    let cross_entry = cross_by_grade.entry(grade).or_default().entry(context_entity.clone()).or_default().entry(candidate.clone()).or_insert(0);
+                    *cross_entry = cross_entry.checked_add(count)?;
+                }
+            }
+        }
+
+        let mut levels = Vec::new();
+        let mut prev_same: Option<BTreeMap<ConceptId, i128>> = None;
+        for &grade in same_by_grade.keys() {
+            let mut cumulative = BTreeMap::<ConceptId, i128>::new();
+            for (&dg, counts) in &same_by_grade {
+                if dg <= grade {
+                    for (value, &count) in counts {
+                        let entry = cumulative.entry(value.clone()).or_insert(0);
+                        *entry = entry.checked_add(count)?;
+                    }
+                }
+            }
+            if !cumulative.is_empty() && prev_same.as_ref() != Some(&cumulative) {
+                prev_same = Some(cumulative.clone());
+                levels.push(ContinuationLevel::Raw(cumulative));
+            }
+        }
+
+        let mut prev_cross: Option<BTreeMap<ConceptId, BTreeMap<ConceptId, i128>>> = None;
+        for &grade in cross_by_grade.keys() {
+            let mut cumulative = BTreeMap::<ConceptId, BTreeMap<ConceptId, i128>>::new();
+            for (&dg, contexts) in &cross_by_grade {
+                if dg <= grade {
+                    for (context, counts) in contexts {
+                        let ctx_map = cumulative.entry(context.clone()).or_default();
+                        for (value, &count) in counts {
+                            let entry = ctx_map.entry(value.clone()).or_insert(0);
+                            *entry = entry.checked_add(count)?;
+                        }
+                    }
+                }
+            }
+            if !cumulative.is_empty() && prev_cross.as_ref() != Some(&cumulative) {
+                let contexts = cumulative.values().cloned().collect::<Vec<_>>();
+                prev_cross = Some(cumulative);
+                levels.push(ContinuationLevel::Normalized(contexts));
+            }
+        }
+
+        if !backoff.is_empty() {
+            levels.push(ContinuationLevel::Raw(backoff));
+        }
+
+        interpolated_continuation(&levels)
     }
 
     pub(super) fn materialize_completion_rows(&mut self, result: &CompletionResult) -> Option<ConceptId> {
@@ -1051,7 +1321,10 @@ impl Pangine {
         }
 
         match (&source.0.kind, &question.0.kind) {
-            (ConceptKind::Named(source_name), ConceptKind::Named(question_name)) => {
+            (ConceptKind::Named(source_name), ConceptKind::Named(question_name))
+            | (ConceptKind::Entity(source_name), ConceptKind::Entity(question_name))
+            | (ConceptKind::EntityVar(source_name), ConceptKind::EntityVar(question_name))
+            | (ConceptKind::VocabVar(source_name), ConceptKind::VocabVar(question_name)) => {
                 if source_name == question_name {
                     exact_structural_completion()
                 } else {
@@ -1207,7 +1480,7 @@ impl Pangine {
         }
 
         match &template.0.kind {
-            ConceptKind::Named(_) => Some(template.clone()),
+            ConceptKind::Named(_) | ConceptKind::Entity(_) | ConceptKind::EntityVar(_) | ConceptKind::VocabVar(_) => Some(template.clone()),
             ConceptKind::Percept { .. } => None,
             ConceptKind::Ordered { components } => {
                 let components = components.clone();
@@ -1226,6 +1499,9 @@ impl Pangine {
         }
     }
 }
+
+/// Generalized alignments and optional schema Concept grouped by projected derivation.
+pub(super) type ProjectionMetadata = BTreeMap<(ConceptId, DerivationKey), (Vec<CompletionAlignment>, Option<ConceptId>)>;
 
 /// Returns a projected value's evidence count: the sum of its derivation weights.
 pub(super) fn projection_strength(derivations: &BTreeMap<DerivationKey, Relevance>) -> Option<Relevance> {
@@ -1283,6 +1559,156 @@ fn refresh_completion_evidence_routes(evidence: &mut [CompletionEvidence], activ
     true
 }
 
+/// Upper bound on cross-experience Cartesian combinations evaluated for
+/// `Composed` rows so multi-clause questions never blow up combinatorially.
+const MAX_COMPOSED_PRODUCTS: usize = 1_024;
+
+// Joins clauses by Percept-connected groups. Exact rows always require groups
+// to connect through shared `QuestionSource`s, so independent groups never
+// form an exponential cross-experience Cartesian product for `@`.
+fn join_question_clauses(
+    question: &ConceptId,
+    mut clause_evidence: impl FnMut(&ConceptId) -> BTreeSet<CompletionEvidence>,
+    allow_composed: bool,
+) -> BTreeSet<Completion> {
+    let groups = question_clause_groups(question);
+    if groups.len() <= 1 {
+        return join_clauses(&question_clauses(question), clause_evidence);
+    }
+
+    let mut group_rows = Vec::with_capacity(groups.len());
+    for group in &groups {
+        let rows = join_clauses(group, &mut clause_evidence);
+        if rows.is_empty() {
+            return BTreeSet::new();
+        }
+        group_rows.push(rows);
+    }
+
+    let total_product = group_rows.iter().try_fold(1_usize, |acc, rows| acc.checked_mul(rows.len()));
+    if allow_composed && total_product.is_some_and(|count| count <= MAX_COMPOSED_PRODUCTS) {
+        let mut products = group_rows.remove(0);
+        for rows in group_rows {
+            products = join_group_completions(products, &rows, false);
+            if products.is_empty() {
+                break;
+            }
+        }
+        return products;
+    }
+
+    // Exact-only connected-source join across independent groups:
+    // separate multi-source groups from single-source groups (where every row
+    // carries a single `QuestionSource` and therefore cannot bridge sources).
+    let mut multi_groups = Vec::new();
+    let mut single_groups = Vec::new();
+    for rows in group_rows {
+        if rows.iter().all(|row| completion_sources(row).len() == 1) {
+            let mut by_source = BTreeMap::<QuestionSource, Vec<Completion>>::new();
+            for row in rows {
+                if let Some(source) = completion_sources(&row).into_iter().next() {
+                    by_source.entry(source).or_default().push(row);
+                }
+            }
+            single_groups.push(by_source);
+        } else {
+            multi_groups.push(rows);
+        }
+    }
+
+    if multi_groups.is_empty() {
+        // Every group is single-source, so an exact row must come from one
+        // `QuestionSource` present in every group.
+        single_groups.sort_by_key(BTreeMap::len);
+        let Some((smallest, rest)) = single_groups.split_first() else {
+            return BTreeSet::new();
+        };
+        let mut exact = BTreeSet::new();
+        for (source, seed_rows) in smallest {
+            if !rest.iter().all(|group| group.contains_key(source)) {
+                continue;
+            }
+            let mut products: BTreeSet<Completion> = seed_rows.iter().cloned().collect();
+            for group in rest {
+                products = join_group_completions(products, &group[source], false);
+                if products.is_empty() {
+                    break;
+                }
+            }
+            exact.extend(products);
+        }
+        return exact;
+    }
+
+    let mut products = multi_groups.remove(0);
+    for rows in multi_groups {
+        products = join_group_completions(products, &rows, true);
+        if products.is_empty() {
+            return BTreeSet::new();
+        }
+    }
+    for single in &single_groups {
+        let mut next = BTreeSet::new();
+        for product in products {
+            let active_sources = completion_sources(&product);
+            let matching: Vec<Completion> = active_sources.iter().filter_map(|source| single.get(source)).flatten().cloned().collect();
+            if !matching.is_empty() {
+                next.extend(join_group_completions(BTreeSet::from([product]), &matching, false));
+            }
+        }
+        products = next;
+        if products.is_empty() {
+            break;
+        }
+    }
+    products
+}
+
+fn completion_sources(completion: &Completion) -> BTreeSet<QuestionSource> {
+    completion.evidence.iter().map(|fragment| fragment.source.source_view.source.clone()).collect()
+}
+
+fn join_group_completions<'a>(
+    products: BTreeSet<Completion>,
+    other_rows: impl IntoIterator<Item = &'a Completion>,
+    require_shared_source: bool,
+) -> BTreeSet<Completion> {
+    let other_rows: Vec<&Completion> = other_rows.into_iter().collect();
+    let mut next = BTreeSet::new();
+    for product in products {
+        let product_sources = if require_shared_source { Some(completion_sources(&product)) } else { None };
+        for other in &other_rows {
+            if let Some(sources) = &product_sources {
+                if sources.is_disjoint(&completion_sources(other)) {
+                    continue;
+                }
+            }
+            let Some(assignment) = Pangine::merge_projection_assignments(&product.assignment, &other.assignment) else {
+                continue;
+            };
+            let mut joined = BTreeSet::from([Completion {
+                assignment: product.assignment.clone(),
+                evidence: product.evidence.clone(),
+                adjustments: Vec::new(),
+                grade: CompletionGrade::Exact,
+                alignments: Vec::new(),
+                schema: None,
+            }]);
+            for fragment in &other.evidence {
+                joined = join_clause_evidence(joined, &BTreeSet::from([fragment.clone()]));
+                if joined.is_empty() {
+                    break;
+                }
+            }
+            for mut row in joined {
+                row.assignment = assignment.clone();
+                next.insert(row);
+            }
+        }
+    }
+    next
+}
+
 // Joins the clauses in question order, asking for each clause's evidence only
 // while rows remain.
 fn join_clauses(clauses: &[ConceptId], mut clause_evidence: impl FnMut(&ConceptId) -> BTreeSet<CompletionEvidence>) -> BTreeSet<Completion> {
@@ -1292,6 +1718,7 @@ fn join_clauses(clauses: &[ConceptId], mut clause_evidence: impl FnMut(&ConceptI
         adjustments: Vec::new(),
         grade: CompletionGrade::Exact,
         alignments: Vec::new(),
+        schema: None,
     }]);
     for clause in clauses {
         products = join_clause_evidence(products, &clause_evidence(clause));
@@ -1331,7 +1758,14 @@ fn join_clause_evidence(products: BTreeSet<Completion>, clause_evidence: &BTreeS
             let mut evidence = evidence.clone();
             Rc::make_mut(&mut evidence.source).source_route_products = source_route_products;
             joined_evidence.push(evidence);
-            next.insert(Completion { assignment, evidence: joined_evidence, adjustments: Vec::new(), grade: CompletionGrade::Exact, alignments: Vec::new() });
+            next.insert(Completion {
+                assignment,
+                evidence: joined_evidence,
+                adjustments: Vec::new(),
+                grade: CompletionGrade::Exact,
+                alignments: Vec::new(),
+                schema: None,
+            });
         }
     }
     next

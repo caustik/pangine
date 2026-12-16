@@ -41,7 +41,7 @@ impl Pangine {
         percept_evaluation: PerceptEvaluation,
     ) -> Option<ConceptId> {
         match &concept.0.kind {
-            ConceptKind::Named(_) => Some(concept.clone()),
+            ConceptKind::Named(_) | ConceptKind::Entity(_) | ConceptKind::EntityVar(_) | ConceptKind::VocabVar(_) => Some(concept.clone()),
             ConceptKind::Percept { .. } => {
                 if matches!(percept_evaluation, PerceptEvaluation::AssignedValues) && !self.current_value_percepts.contains(&concept.index()) {
                     return Some(concept.clone());

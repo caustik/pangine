@@ -271,6 +271,7 @@ impl Pangine {
                 Ok(concept.map(ParsedUnionOperand::ordinary))
             }
             Some('[') => Ok(self.parse_bracket(parser)?.map(ParsedUnionOperand::ordinary)),
+            Some('<') => Ok(Some(ParsedUnionOperand::ordinary(self.parse_angle(parser)?))),
             Some('{') => Ok(self.parse_percept(parser)?.map(ParsedUnionOperand::ordinary)),
             Some(operator @ ('$' | '&' | '^')) => {
                 parser.next();
@@ -304,17 +305,7 @@ impl Pangine {
 
     fn parse_percept(&mut self, parser: &mut Parser) -> ParseResult<Option<ConceptId>> {
         parser.next();
-        let name = if parser.peek() == Some('"') {
-            parser.parse_quoted_text()?
-        } else if parser.consume('*') {
-            GLOBAL_PERCEPT_NAME.to_owned()
-        } else {
-            let name = parser.parse_name(true);
-            if name.is_empty() {
-                return Err(ParseError::InvalidSyntax);
-            }
-            name
-        };
+        let name = if parser.consume('*') { GLOBAL_PERCEPT_NAME.to_owned() } else { parser.parse_delimiter_text()? };
         let percept = self.reference_percept(&name);
         parser.expect('}')?;
 
@@ -325,7 +316,10 @@ impl Pangine {
     fn parse_bracket(&mut self, parser: &mut Parser) -> ParseResult<Option<ConceptId>> {
         parser.next();
 
-        let concept = if parser.peek() == Some('"') {
+        let concept = if parser.consume('?') {
+            let name = parser.parse_delimiter_text()?;
+            Some(self.reference_vocab_var(&name))
+        } else if parser.peek() == Some('"') {
             let name = parser.parse_quoted_text()?;
             Some(self.reference_name(&name))
         } else {
@@ -335,6 +329,14 @@ impl Pangine {
         parser.expect(']')?;
 
         Ok(concept)
+    }
+
+    fn parse_angle(&mut self, parser: &mut Parser) -> ParseResult<ConceptId> {
+        parser.next();
+        let is_var = parser.consume('?');
+        let name = parser.parse_delimiter_text()?;
+        parser.expect('>')?;
+        Ok(if is_var { self.reference_entity_var(&name) } else { self.reference_entity(&name) })
     }
 
     fn parse_percept_action(&mut self, parser: &mut Parser, percept: ConceptId) -> ParseResult<Option<ConceptId>> {
@@ -530,8 +532,20 @@ impl Parser {
         char::from_u32(value).ok_or(ParseError::InvalidSyntax)
     }
 
+    fn parse_delimiter_text(&mut self) -> ParseResult<String> {
+        if self.peek() == Some('"') {
+            self.parse_quoted_text()
+        } else {
+            let name = self.parse_name(true);
+            if name.is_empty() {
+                return Err(ParseError::InvalidSyntax);
+            }
+            Ok(name)
+        }
+    }
+
     fn starts_union_operand(&mut self) -> bool {
-        self.peek().is_some_and(|c| matches!(c, '(' | '[' | '{' | '$' | '&' | '^' | '!' | 'x'))
+        self.peek().is_some_and(|c| matches!(c, '(' | '[' | '<' | '{' | '$' | '&' | '^' | '!' | 'x'))
     }
 
     fn parse_integer(&mut self) -> ParseResult<Option<i64>> {
@@ -645,8 +659,9 @@ fn split_script_statements(script: &str) -> ScriptStatements<'_> {
             }
             '(' => stack.push(')'),
             '[' => stack.push(']'),
+            '<' => stack.push('>'),
             '{' => stack.push('}'),
-            ')' | ']' | '}' if stack.last() == Some(&ch) => {
+            ')' | ']' | '>' | '}' if stack.last() == Some(&ch) => {
                 stack.pop();
             }
             _ => {}

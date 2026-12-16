@@ -21,11 +21,12 @@ mod parser;
 mod partition;
 mod question;
 mod question_index;
+mod schema;
 #[cfg(test)]
 mod test_rng;
 mod transport;
 
-pub use answer::{Answer, AnswerChoice, AnswerPossibility, AnswerSource, AnswerSupport, AnswerView};
+pub use answer::{Answer, AnswerChoice, AnswerPossibility, AnswerSource, AnswerSupport, AnswerView, OpenWorldDistribution};
 use choice::SampleGenerator;
 pub use completion::{Completion, CompletionAlignment, CompletionEvidence, CompletionGrade, CompletionRemainder, CompletionRemainderSide, CompletionResult};
 use completion::{CompletionBindingOrigin, CompletionOrderedStep, CompletionOrderedWindow, CompletionRoute};
@@ -34,6 +35,8 @@ use concept_map::ConceptMap;
 pub use interpolation::Probability;
 pub use parser::{ParseError, ParseResult};
 use question_index::PerceptQuestionIndex;
+use schema::MemorySchemas;
+pub use schema::{ConceptSchemaView, ConsolidationSummary, SchemaTier};
 
 type CompositeLookup = BTreeMap<u64, Vec<Weak<Concept>>>;
 type ProjectionAssignment = BTreeMap<ConceptId, ConceptId>;
@@ -49,6 +52,9 @@ type QuestionSourceViews = BTreeMap<QuestionSourceViewKey, BTreeSet<CompletionRo
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ConceptShape {
     Named,
+    Entity,
+    EntityVar,
+    VocabVar,
     Percept,
     Unordered,
     Ordered(usize),
@@ -210,8 +216,14 @@ impl Hash for ConceptId {
 /// The structural kind of an interned concept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConceptKind {
-    /// A named concept.
+    /// A named vocabulary concept (`[name]`).
     Named(String),
+    /// A distinct instance or individual entity (`<name>`).
+    Entity(String),
+    /// A schema variable standing for an entity (`<?name>`).
+    EntityVar(String),
+    /// A schema variable standing for a vocabulary name or relation (`[?name]`).
+    VocabVar(String),
     /// A mutable percept reference.
     Percept {
         /// The percept name.
@@ -237,6 +249,9 @@ impl Concept {
     fn shape(&self) -> ConceptShape {
         match &self.kind {
             ConceptKind::Named(_) => ConceptShape::Named,
+            ConceptKind::Entity(_) => ConceptShape::Entity,
+            ConceptKind::EntityVar(_) => ConceptShape::EntityVar,
+            ConceptKind::VocabVar(_) => ConceptShape::VocabVar,
             ConceptKind::Percept { .. } => ConceptShape::Percept,
             ConceptKind::Unordered => ConceptShape::Unordered,
             ConceptKind::Ordered { components } => ConceptShape::Ordered(components.len()),
@@ -273,6 +288,9 @@ pub struct Pangine {
     id: usize,
     next_concept_id: Cell<usize>,
     names: BTreeMap<String, Weak<Concept>>,
+    entities: BTreeMap<String, Weak<Concept>>,
+    entity_vars: BTreeMap<String, Weak<Concept>>,
+    vocab_vars: BTreeMap<String, Weak<Concept>>,
     percepts: BTreeMap<String, ConceptId>,
     // Mutable Percepts use the same ConceptMap representation as ordinary
     // unordered Concept subconcepts. Keeping the map outside the Rc-backed
@@ -281,6 +299,8 @@ pub struct Pangine {
     // Recursive lookup postings retain complete source identities while
     // allowing questions to skip unrelated experiences.
     percept_question_indexes: BTreeMap<usize, PerceptQuestionIndex>,
+    // Disposable Level-1/Level-2 Concept schemas induced by `consolidate`.
+    percept_schemas: BTreeMap<usize, MemorySchemas>,
     // Disposable materialization cache derived from the Percept subconcepts.
     percept_value_maps: BTreeMap<usize, ConceptMap>,
     // A linked output stores one live answer Concept here. Public value reads
@@ -315,9 +335,13 @@ impl Default for Pangine {
             id,
             next_concept_id: Cell::new(1),
             names: BTreeMap::new(),
+            entities: BTreeMap::new(),
+            entity_vars: BTreeMap::new(),
+            vocab_vars: BTreeMap::new(),
             percepts: BTreeMap::from([(GLOBAL_PERCEPT_NAME.to_owned(), global_percept)]),
             percept_subconcepts: BTreeMap::new(),
             percept_question_indexes: BTreeMap::new(),
+            percept_schemas: BTreeMap::new(),
             percept_value_maps: BTreeMap::new(),
             percept_values: BTreeMap::new(),
             current_value_percepts: BTreeSet::new(),
@@ -432,6 +456,42 @@ impl Pangine {
         concept
     }
 
+    /// Returns the stable entity Concept (`<name>`) for the exact UTF-8 text, creating it if necessary.
+    pub fn reference_entity(&mut self, name: &str) -> ConceptId {
+        if let Some(concept) = self.entities.get(name).and_then(Weak::upgrade) {
+            return ConceptId(concept);
+        }
+
+        let concept = self.alloc(ConceptKind::Entity(name.to_owned()), ConceptMap::new());
+        self.entities.insert(name.to_owned(), Rc::downgrade(&concept.0));
+        self.maybe_prune_indexes();
+        concept
+    }
+
+    /// Returns the stable entity variable Concept (`<?name>`) for the exact UTF-8 text, creating it if necessary.
+    pub fn reference_entity_var(&mut self, name: &str) -> ConceptId {
+        if let Some(concept) = self.entity_vars.get(name).and_then(Weak::upgrade) {
+            return ConceptId(concept);
+        }
+
+        let concept = self.alloc(ConceptKind::EntityVar(name.to_owned()), ConceptMap::new());
+        self.entity_vars.insert(name.to_owned(), Rc::downgrade(&concept.0));
+        self.maybe_prune_indexes();
+        concept
+    }
+
+    /// Returns the stable vocabulary variable Concept (`[?name]`) for the exact UTF-8 text, creating it if necessary.
+    pub fn reference_vocab_var(&mut self, name: &str) -> ConceptId {
+        if let Some(concept) = self.vocab_vars.get(name).and_then(Weak::upgrade) {
+            return ConceptId(concept);
+        }
+
+        let concept = self.alloc(ConceptKind::VocabVar(name.to_owned()), ConceptMap::new());
+        self.vocab_vars.insert(name.to_owned(), Rc::downgrade(&concept.0));
+        self.maybe_prune_indexes();
+        concept
+    }
+
     /// Returns the stable percept handle for `name`, creating it if necessary.
     pub fn reference_percept(&mut self, name: &str) -> ConceptId {
         if let Some(concept) = self.percepts.get(name) {
@@ -499,6 +559,30 @@ impl Pangine {
     pub fn get_name<'a>(&self, concept: &'a ConceptId) -> Option<&'a str> {
         match self.concept_kind(concept)? {
             ConceptKind::Named(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the name of an owned entity concept.
+    pub fn get_entity<'a>(&self, concept: &'a ConceptId) -> Option<&'a str> {
+        match self.concept_kind(concept)? {
+            ConceptKind::Entity(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the name of an owned entity variable concept.
+    pub fn get_entity_var<'a>(&self, concept: &'a ConceptId) -> Option<&'a str> {
+        match self.concept_kind(concept)? {
+            ConceptKind::EntityVar(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the name of an owned vocabulary variable concept.
+    pub fn get_vocab_var<'a>(&self, concept: &'a ConceptId) -> Option<&'a str> {
+        match self.concept_kind(concept)? {
+            ConceptKind::VocabVar(name) => Some(name.as_str()),
             _ => None,
         }
     }

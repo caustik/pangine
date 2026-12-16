@@ -52,8 +52,13 @@ const ADJUSTMENTS: &str = "pangine-answer-adjustments";
 const ADJUSTMENT: &str = "pangine-answer-adjustment";
 const COMPOSED: &str = "pangine-answer-composed";
 const GENERALIZED: &str = "pangine-answer-generalized";
+const SCHEMA_L1: &str = "pangine-answer-schema-l1";
+const CONCRETE_PARTIAL: &str = "pangine-answer-concrete-partial";
+const SCHEMA_L2: &str = "pangine-answer-schema-l2";
+const GLOBAL_BACKOFF: &str = "pangine-answer-global-backoff";
 const ALIGNMENTS: &str = "pangine-answer-alignments";
 const ALIGNMENT: &str = "pangine-answer-alignment";
+const SCHEMA: &str = "pangine-answer-schema";
 const PARTIAL: &str = "pangine-partial-answer";
 const PARTIAL_GENERALIZED: &str = "pangine-partial-generalized";
 const PARTIAL_SKIPPED: &str = "pangine-partial-skipped";
@@ -350,6 +355,9 @@ fn encode_completion(pangine: &mut Pangine, completion: &Completion) -> ConceptI
                 if !adjustment.alignments.is_empty() {
                     fields.push(encode_alignments(pangine, &adjustment.alignments));
                 }
+                if let Some(schema) = &adjustment.schema {
+                    fields.push(tagged(pangine, SCHEMA, vec![schema.clone()]));
+                }
                 tagged(pangine, ADJUSTMENT, fields)
             })
             .collect::<Vec<_>>();
@@ -359,6 +367,9 @@ fn encode_completion(pangine: &mut Pangine, completion: &Completion) -> ConceptI
     if !completion.alignments().is_empty() {
         fields.push(encode_alignments(pangine, completion.alignments()));
     }
+    if let Some(schema) = completion.schema() {
+        fields.push(tagged(pangine, SCHEMA, vec![schema.clone()]));
+    }
     tagged(pangine, ROW, fields)
 }
 
@@ -367,23 +378,79 @@ fn encode_grade(pangine: &mut Pangine, grade: CompletionGrade) -> Option<Concept
     match grade {
         CompletionGrade::Exact => None,
         CompletionGrade::Composed => Some(tagged(pangine, COMPOSED, Vec::new())),
+        CompletionGrade::SchemaL1 { matched_rels, unmatched_clauses, matched_clauses, support } => {
+            Some(encode_schema_grade(pangine, SCHEMA_L1, matched_rels, unmatched_clauses, matched_clauses, support))
+        }
         CompletionGrade::Generalized { distance } => {
             let distance = encode_unsigned(pangine, distance);
             Some(tagged(pangine, GENERALIZED, vec![distance]))
         }
+        CompletionGrade::ConcretePartial { unmatched_rels, unmatched_clauses } => {
+            let fields = vec![encode_unsigned(pangine, unmatched_rels), encode_unsigned(pangine, unmatched_clauses)];
+            Some(tagged(pangine, CONCRETE_PARTIAL, fields))
+        }
+        CompletionGrade::SchemaL2 { matched_rels, unmatched_clauses, matched_clauses, support } => {
+            Some(encode_schema_grade(pangine, SCHEMA_L2, matched_rels, unmatched_clauses, matched_clauses, support))
+        }
+        CompletionGrade::GlobalBackoff => Some(tagged(pangine, GLOBAL_BACKOFF, Vec::new())),
     }
+}
+
+fn encode_schema_grade(pangine: &mut Pangine, tag: &str, matched_rels: usize, unmatched_clauses: usize, matched_clauses: usize, support: usize) -> ConceptId {
+    let fields = vec![
+        encode_unsigned(pangine, matched_rels),
+        encode_unsigned(pangine, unmatched_clauses),
+        encode_unsigned(pangine, matched_clauses),
+        encode_unsigned(pangine, support),
+    ];
+    tagged(pangine, tag, fields)
+}
+
+fn decode_schema_grade(pangine: &Pangine, field: &ConceptId, tag: &str) -> Option<(usize, usize, usize, usize)> {
+    let [matched_rels, unmatched_clauses, matched_clauses, support] = fixed_fields(pangine, field, tag)?;
+    Some((
+        decode_unsigned(pangine, matched_rels)?,
+        decode_unsigned(pangine, unmatched_clauses)?,
+        decode_unsigned(pangine, matched_clauses)?,
+        decode_unsigned(pangine, support)?,
+    ))
 }
 
 fn decode_grade<'a>(pangine: &Pangine, optional: &mut std::iter::Peekable<impl Iterator<Item = &'a ConceptId>>) -> Option<CompletionGrade> {
     if optional.next_if(|field| tagged_fields(pangine, field, COMPOSED).is_some_and(<[ConceptId]>::is_empty)).is_some() {
         return Some(CompletionGrade::Composed);
     }
-    let Some(field) = optional.next_if(|field| fixed_fields::<1>(pangine, field, GENERALIZED).is_some()) else {
-        return Some(CompletionGrade::Exact);
+    if optional.next_if(|field| tagged_fields(pangine, field, GLOBAL_BACKOFF).is_some_and(<[ConceptId]>::is_empty)).is_some() {
+        return Some(CompletionGrade::GlobalBackoff);
+    }
+    if let Some(field) = optional.next_if(|field| fixed_fields::<1>(pangine, field, GENERALIZED).is_some()) {
+        let [distance] = fixed_fields(pangine, field, GENERALIZED)?;
+        return Some(CompletionGrade::Generalized { distance: decode_unsigned(pangine, distance)? });
+    }
+    if let Some(field) = optional.next_if(|field| fixed_fields::<2>(pangine, field, CONCRETE_PARTIAL).is_some()) {
+        let [unmatched_rels, unmatched_clauses] = fixed_fields(pangine, field, CONCRETE_PARTIAL)?;
+        return Some(CompletionGrade::ConcretePartial {
+            unmatched_rels: decode_unsigned(pangine, unmatched_rels)?,
+            unmatched_clauses: decode_unsigned(pangine, unmatched_clauses)?,
+        });
+    }
+    if let Some(field) = optional.next_if(|field| fixed_fields::<4>(pangine, field, SCHEMA_L1).is_some()) {
+        let (matched_rels, unmatched_clauses, matched_clauses, support) = decode_schema_grade(pangine, field, SCHEMA_L1)?;
+        return Some(CompletionGrade::SchemaL1 { matched_rels, unmatched_clauses, matched_clauses, support });
+    }
+    if let Some(field) = optional.next_if(|field| fixed_fields::<4>(pangine, field, SCHEMA_L2).is_some()) {
+        let (matched_rels, unmatched_clauses, matched_clauses, support) = decode_schema_grade(pangine, field, SCHEMA_L2)?;
+        return Some(CompletionGrade::SchemaL2 { matched_rels, unmatched_clauses, matched_clauses, support });
+    }
+    Some(CompletionGrade::Exact)
+}
+
+fn decode_optional_schema<'a>(pangine: &Pangine, optional: &mut std::iter::Peekable<impl Iterator<Item = &'a ConceptId>>) -> Option<Option<ConceptId>> {
+    let Some(field) = optional.next_if(|field| fixed_fields::<1>(pangine, field, SCHEMA).is_some()) else {
+        return Some(None);
     };
-    let [distance] = fixed_fields(pangine, field, GENERALIZED)?;
-    let distance = decode_unsigned(pangine, distance)?;
-    (distance != 0).then_some(CompletionGrade::Generalized { distance })
+    let [schema] = fixed_fields(pangine, field, SCHEMA)?;
+    Some(Some(schema.clone()))
 }
 
 fn decode_completion(pangine: &Pangine, concept: &ConceptId) -> Option<Completion> {
@@ -403,12 +470,16 @@ fn decode_completion(pangine: &Pangine, concept: &ConceptId) -> Option<Completio
     };
     let grade = decode_grade(pangine, &mut optional)?;
     let alignments = decode_optional_alignments(pangine, &mut optional)?;
+    let schema = decode_optional_schema(pangine, &mut optional)?;
     if optional.next().is_some() {
         return None;
     }
     adjustments.sort();
     adjustments.dedup();
-    Some(Completion::from_parts(decode_bindings(pangine, bindings, BINDINGS)?, decode_evidence_set(pangine, evidence)?, adjustments, grade, alignments))
+    Some(
+        Completion::from_parts(decode_bindings(pangine, bindings, BINDINGS)?, decode_evidence_set(pangine, evidence)?, adjustments, grade, alignments)
+            .with_schema(schema),
+    )
 }
 
 fn decode_adjustment(pangine: &Pangine, concept: &ConceptId) -> Option<CompletionAdjustment> {
@@ -421,10 +492,11 @@ fn decode_adjustment(pangine: &Pangine, concept: &ConceptId) -> Option<Completio
     let mut optional = fields[2..].iter().peekable();
     let grade = decode_grade(pangine, &mut optional)?;
     let alignments = decode_optional_alignments(pangine, &mut optional)?;
+    let schema = decode_optional_schema(pangine, &mut optional)?;
     if optional.next().is_some() {
         return None;
     }
-    Some(CompletionAdjustment { grade, factor, evidence: decode_evidence_set(pangine, evidence)?, alignments })
+    Some(CompletionAdjustment { grade, factor, evidence: decode_evidence_set(pangine, evidence)?, alignments, schema })
 }
 
 fn encode_alignments(pangine: &mut Pangine, alignments: &[CompletionAlignment]) -> ConceptId {
@@ -567,7 +639,7 @@ fn tagged_fields<'a>(pangine: &Pangine, concept: &'a ConceptId, tag: &str) -> Op
             let marker = components.first()?;
             (pangine.get_name(marker) == Some(tag)).then_some(&components[1..])
         }
-        ConceptKind::Percept { .. } | ConceptKind::Unordered => None,
+        ConceptKind::Entity(_) | ConceptKind::EntityVar(_) | ConceptKind::VocabVar(_) | ConceptKind::Percept { .. } | ConceptKind::Unordered => None,
     }
 }
 

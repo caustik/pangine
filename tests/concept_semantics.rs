@@ -39,10 +39,66 @@ fn references_names_and_parentheses() {
         "({A})" => "{A}",
         "(({A}))" => "{A}",
     });
-    test.assert_invalid(["[?]", "[?A]", "[&A]", "[%]"]);
+    test.assert_invalid(["[?]", "<>", "<?>", "[&A]", "[%]", "<&A>", "<?&A>", "[?&A]"]);
 
     let concept_a = test.concept("[A]");
     assert_eq!(test.engine().get_name(&concept_a), Some("A"));
+}
+
+#[test]
+fn entity_and_schema_variable_kinds_are_distinct_and_round_trip() {
+    let mut pangine = Pangine::new();
+
+    let named = pangine.reference_concept("[cat]").unwrap().unwrap();
+    let entity = pangine.reference_concept("<cat>").unwrap().unwrap();
+    let entity_var = pangine.reference_concept("<?cat>").unwrap().unwrap();
+    let vocab_var = pangine.reference_concept("[?cat]").unwrap().unwrap();
+    let percept = pangine.reference_concept("{cat}").unwrap().unwrap();
+
+    assert_eq!(pangine.get_name(&named), Some("cat"));
+    assert_eq!(pangine.get_entity(&entity), Some("cat"));
+    assert_eq!(pangine.get_entity_var(&entity_var), Some("cat"));
+    assert_eq!(pangine.get_vocab_var(&vocab_var), Some("cat"));
+    assert_eq!(pangine.get_name(&entity), None);
+    assert_eq!(pangine.get_name(&entity_var), None);
+    assert_eq!(pangine.get_name(&vocab_var), None);
+    assert_eq!(pangine.get_entity(&named), None);
+
+    assert_eq!(entity, pangine.reference_entity("cat"));
+    assert_eq!(entity_var, pangine.reference_entity_var("cat"));
+    assert_eq!(vocab_var, pangine.reference_vocab_var("cat"));
+
+    // All five kinds are distinct and keep a stable canonical union order.
+    let union = pangine.reference_concept("[?cat]<?cat><cat>[cat]{cat}").unwrap().unwrap();
+    assert_eq!(pangine.format_concept(&union, false), "{cat}[cat]<cat><?cat>[?cat]");
+    assert_ne!(named, entity);
+    assert_ne!(entity, entity_var);
+    assert_ne!(entity_var, vocab_var);
+    assert_ne!(vocab_var, percept);
+
+    // Escaped spellings stay unambiguous across literal `?` names and empty strings.
+    for (source, expected) in [
+        (r#"["?x"]"#, r#"["?x"]"#),
+        (r#"<"?x">"#, r#"<"?x">"#),
+        (r#"<"">"#, r#"<"">"#),
+        (r#"<?"">"#, r#"<?"">"#),
+        (r#"[?""]"#, r#"[?""]"#),
+        (r#"<"a>b">"#, r#"<"a>b">"#),
+        (r#"<?"a b">"#, "<?a b>"),
+        (r#"[?"r 1"]"#, "[?r 1]"),
+    ] {
+        let parsed = pangine.reference_concept(source).unwrap().unwrap();
+        assert_eq!(pangine.format_concept(&parsed, false), expected, "{source}");
+        assert_eq!(pangine.reference_concept(expected).unwrap(), Some(parsed), "{source}");
+    }
+
+    // Exact `@` matching keeps `[Tom]` and `<Tom>` strictly separate.
+    pangine.reference_concept("{mem} ~= <Tom>->[parent]-><Joe>").unwrap();
+    pangine.reference_concept("{mem} ~= [Tom]->[parent]->[Joe]").unwrap();
+    let entity_out = pangine.reference_concept("{mem} @ <Tom>->[parent]->{out}; ${out}").unwrap().unwrap();
+    assert_eq!(pangine.format_concept(&entity_out, false), "<Joe>");
+    let named_out = pangine.reference_concept("{mem} @ [Tom]->[parent]->{out}; ${out}").unwrap().unwrap();
+    assert_eq!(pangine.format_concept(&named_out, false), "[Joe]");
 }
 
 #[test]

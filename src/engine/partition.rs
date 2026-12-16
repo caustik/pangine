@@ -224,7 +224,11 @@ impl Pangine {
                     members.insert(experience, Relevance::new(count));
                 }
             }
+            let was_consolidated = self.percept_schemas.contains_key(&memory.index());
             self.write_memory_copy(&memory, members);
+            if was_consolidated {
+                self.consolidate(&memory);
+            }
         }
         self.partitions = Some(partitions);
         true
@@ -307,6 +311,22 @@ impl Pangine {
     /// answers over the other selected Percepts, and the partial answers
     /// reduce.
     pub(super) fn complete_partitioned(&mut self, sources: &[ConceptId], question: &ConceptId, graded: bool) -> Option<CompletionResult> {
+        self.complete_partitioned_inner(sources, question, graded, graded)
+    }
+
+    /// Computes exact and composed rows across partitions without running
+    /// per-partition concrete generalization (used before `M6` schema matching).
+    pub(super) fn complete_partitioned_exact_and_composed(&mut self, sources: &[ConceptId], question: &ConceptId) -> Option<CompletionResult> {
+        self.complete_partitioned_inner(sources, question, false, true)
+    }
+
+    fn complete_partitioned_inner(
+        &mut self,
+        sources: &[ConceptId],
+        question: &ConceptId,
+        request_generalized: bool,
+        reduce_graded: bool,
+    ) -> Option<CompletionResult> {
         if !self.valid_question_sources(sources, question) {
             return None;
         }
@@ -314,10 +334,9 @@ impl Pangine {
         let mut partitions = self.partitions.take()?;
         let (memories, local): (Vec<_>, Vec<_>) = sources.iter().cloned().partition(|source| partitions.memories.contains(source));
         let names = Arc::new(memories.iter().filter_map(|memory| percept_name(memory).map(str::to_owned)).collect::<Vec<_>>());
-        let replies = self
-            .export_graph(question)
-            .map(Arc::new)
-            .map(|question| partitions.broadcast(|| Request::Answer { memories: Arc::clone(&names), question: Arc::clone(&question), graded }));
+        let replies = self.export_graph(question).map(Arc::new).map(|question| {
+            partitions.broadcast(|| Request::Answer { memories: Arc::clone(&names), question: Arc::clone(&question), graded: request_generalized })
+        });
         self.partitions = Some(partitions);
 
         let mut parts = Vec::new();
@@ -329,9 +348,9 @@ impl Pangine {
             parts.push(PartialAnswer::decode(self, &encoded)?);
         }
         if !local.is_empty() {
-            parts.push(self.partial_answer(&local, question, graded)?);
+            parts.push(self.partial_answer(&local, question, request_generalized)?);
         }
-        self.reduce_partial_answers(question, parts, graded)
+        self.reduce_partial_answers(question, parts, reduce_graded)
     }
 
     /// Lists, for each partition, the distinct experiences each memory holds

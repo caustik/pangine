@@ -298,7 +298,7 @@ impl Pangine {
                     }
                 }
             }
-            ConceptKind::Named(_) | ConceptKind::Percept { .. } => {}
+            ConceptKind::Named(_) | ConceptKind::Entity(_) | ConceptKind::EntityVar(_) | ConceptKind::VocabVar(_) | ConceptKind::Percept { .. } => {}
         }
     }
 

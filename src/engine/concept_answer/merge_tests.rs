@@ -277,7 +277,11 @@ impl Coverage {
         for row in &answer.rows {
             match row.grade() {
                 CompletionGrade::Composed => self.composed += 1,
-                CompletionGrade::Generalized { .. } => self.generalized += 1,
+                CompletionGrade::Generalized { .. }
+                | CompletionGrade::ConcretePartial { .. }
+                | CompletionGrade::SchemaL1 { .. }
+                | CompletionGrade::SchemaL2 { .. }
+                | CompletionGrade::GlobalBackoff => self.generalized += 1,
                 CompletionGrade::Exact => {
                     let routes = row
                         .evidence()
