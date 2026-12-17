@@ -809,6 +809,60 @@ fn consolidate_induces_entity_output_schema_for_grandparent() {
     assert!(support_grades(&mut pangine, "{who}")[0].iter().all(|grade| matches!(grade, CompletionGrade::SchemaL1 { .. })));
 }
 
+#[test]
+fn consolidate_preserves_concrete_source_alignments_for_r2_continuation() {
+    let mut pangine = Pangine::new();
+    // 5 normal repos: [clean-cache] 4x each, [pin-legacy-sdk] 1x each.
+    for i in 0..5 {
+        for _ in 0..4 {
+            must_ref(
+                &mut pangine,
+                &format!("{{m}} ~= (<ep_n_{i}>->[in-repo]-><repo_{i}>)(<ep_n_{i}>->[error]->[link-fail])(<ep_n_{i}>->[fix]->[clean-cache])"),
+            );
+        }
+        must_ref(&mut pangine, &format!("{{m}} ~= (<ep_n_{i}>->[in-repo]-><repo_{i}>)(<ep_n_{i}>->[error]->[link-fail])(<ep_n_{i}>->[fix]->[pin-legacy-sdk])"));
+    }
+    // 1 noisy legacy repo: [pin-legacy-sdk] 25x, plus 2 unrelated episodes so BIC retains the [link-fail] schema.
+    for _ in 0..25 {
+        must_ref(&mut pangine, "{m} ~= (<ep_leg>->[in-repo]-><legacy-vst>)(<ep_leg>->[error]->[link-fail])(<ep_leg>->[fix]->[pin-legacy-sdk])");
+    }
+    for i in 0..3 {
+        must_ref(&mut pangine, &format!("{{m}} ~= (<ep_o_{i}>->[in-repo]-><other_{i}>)(<ep_o_{i}>->[error]->[eperm])(<ep_o_{i}>->[fix]->[retry])"));
+    }
+
+    let mem = pangine.reference_percept("m");
+    let summary = pangine.consolidate(&mem).expect("consolidate skewed memory");
+    assert!(summary.level1_schemas() >= 2, "expected consolidated L1 schemas: {summary:?}");
+
+    // Query fresh unseen repo: SchemaL1 matches, and per-source concrete entity alignments let R2
+    // give each distinct repo equal continuation weight so [clean-cache] beats [pin-legacy-sdk].
+    must_ref(&mut pangine, "{m} @~ (<ep_q>->[in-repo]-><fresh-app>)(<ep_q>->[error]->[link-fail])(<ep_q>->[fix]->{fix})");
+    let fix_p = must_ref(&mut pangine, "{fix}");
+    let fresh_repo = pangine.reference_entity("fresh-app");
+    let fresh_view = pangine.answer_view(&fix_p).expect("linked answer");
+    assert!(
+        fresh_view.possibilities(&mut pangine).unwrap().iter().any(|p| p.support().iter().any(|s| matches!(s.grade(), CompletionGrade::SchemaL1 { .. }))),
+        "expected SchemaL1 to fire after consolidate"
+    );
+    let fresh_r2 = fresh_view.continuation_probabilities(&mut pangine, &fresh_repo).expect("R2 continuation");
+    let clean_id = pangine.reference_name("clean-cache");
+    let legacy_id = pangine.reference_name("pin-legacy-sdk");
+    assert!(
+        fresh_r2[&clean_id].as_f64() > fresh_r2[&legacy_id].as_f64(),
+        "R2 after consolidate must prefer [clean-cache] on a fresh repo: clean={} legacy={}",
+        fresh_r2[&clean_id],
+        fresh_r2[&legacy_id]
+    );
+
+    // Query `<legacy-vst>` itself: literal entity match stays in the finer same-context tier.
+    must_ref(&mut pangine, "{m} @~ (<ep_q2>->[in-repo]-><legacy-vst>)(<ep_q2>->[error]->[link-fail])(<ep_q2>->[fix]->{fix2})");
+    let fix2_p = must_ref(&mut pangine, "{fix2}");
+    let legacy_repo = pangine.reference_entity("legacy-vst");
+    let legacy_view = pangine.answer_view(&fix2_p).expect("linked legacy answer");
+    let legacy_r2 = legacy_view.continuation_probabilities(&mut pangine, &legacy_repo).expect("R2 legacy continuation");
+    assert!(legacy_r2[&legacy_id].as_f64() > 0.85, "R2 after consolidate must preserve [pin-legacy-sdk] on <legacy-vst>: {}", legacy_r2[&legacy_id]);
+}
+
 fn support_grades(pangine: &mut Pangine, projection: &str) -> Vec<Vec<CompletionGrade>> {
     let projection = must_ref(pangine, projection);
     let view = pangine.answer_view(&projection).expect("linked answer");

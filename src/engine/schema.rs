@@ -173,6 +173,14 @@ struct GroupContext<'a> {
 type SchemaMatchMap = BTreeMap<QuestionSource, (ConceptId, CompletionGrade, Option<ConceptId>, Vec<CompletionAlignment>)>;
 
 #[derive(Clone)]
+struct SchemaSupportEntry {
+    source: QuestionSource,
+    weight: usize,
+    /// Concrete case entity bound to each schema `EntityVar(var_idx)` during consolidation.
+    var_entities: BTreeMap<usize, ConceptId>,
+}
+
+#[derive(Clone)]
 struct InducedSchema {
     tier: SchemaTier,
     concept: ConceptId,
@@ -181,7 +189,7 @@ struct InducedSchema {
     num_entity_vars: usize,
     entity_output_var: Option<usize>,
     /// Supporting concrete experiences per canonical outcome key.
-    support: BTreeMap<OutcomeKey, Vec<(QuestionSource, usize)>>,
+    support: BTreeMap<OutcomeKey, Vec<SchemaSupportEntry>>,
     /// Displayable outcome support map (outcome ConceptId -> total evidence weight).
     outcome_support: BTreeMap<ConceptId, usize>,
     total_support: usize,
@@ -857,23 +865,25 @@ impl Pangine {
                             }
                         };
 
-                        // Build query-to-schema alignments (`<q_ent> ~ <?ek>`, `[q_rel] ~ [?rk]`).
-                        let mut alignments = Vec::new();
+                        // Map schema entity variables to query entities and record Level-2
+                        // relation-variable alignments (`[q_rel] ~ [?rk]`). Concrete per-source
+                        // entity alignments (`<q_ent> ~ <case_ent>`) are resolved below per
+                        // supporting experience so `R2` continuation stays context-aware after
+                        // consolidation.
                         let mut var_to_query_entity = BTreeMap::<usize, ConceptId>::new();
                         for (schema_atom, query_atom) in &entity_map {
                             if let (McsAtom::EntityVar(var_idx), McsAtom::Entity(q_name)) = (schema_atom, query_atom) {
                                 if let Some(q_id) = query.entity_by_key.get(q_name) {
                                     var_to_query_entity.insert(*var_idx, q_id.clone());
-                                    let var_id = self.reference_entity_var(&format!("e{var_idx}"));
-                                    alignments.push(CompletionAlignment::new(q_id.clone(), var_id));
                                 }
                             }
                         }
+                        let mut rel_alignments = Vec::new();
                         for (schema_atom, query_atom) in &rel_map {
                             if let (McsAtom::VocabVar(rel_idx), McsAtom::Vocab(q_name)) = (schema_atom, query_atom) {
                                 if let Some(q_id) = query.vocab_by_key.get(q_name) {
                                     let var_id = self.reference_vocab_var(&format!("r{rel_idx}"));
-                                    alignments.push(CompletionAlignment::new(q_id.clone(), var_id));
+                                    rel_alignments.push(CompletionAlignment::new(q_id.clone(), var_id));
                                 }
                             }
                         }
@@ -884,17 +894,18 @@ impl Pangine {
                             };
                             matched_any = true;
                             for sources in schema.support.values() {
-                                for (source, _) in sources {
-                                    if exact_sources.contains(source) {
+                                for entry in sources {
+                                    if exact_sources.contains(&entry.source) {
                                         continue;
                                     }
+                                    let alignments = self.schema_source_alignments(&var_to_query_entity, &entry.var_entities, &rel_alignments);
                                     record_finest_schema_match(
                                         &mut best_by_source,
-                                        source.clone(),
+                                        entry.source.clone(),
                                         resolved_entity.clone(),
                                         grade,
                                         Some(schema.concept.clone()),
-                                        alignments.clone(),
+                                        alignments,
                                     );
                                 }
                             }
@@ -905,17 +916,18 @@ impl Pangine {
                                     continue;
                                 };
                                 let outcome_id = self.reference_name(label_name);
-                                for (source, _) in sources {
-                                    if exact_sources.contains(source) {
+                                for entry in sources {
+                                    if exact_sources.contains(&entry.source) {
                                         continue;
                                     }
+                                    let alignments = self.schema_source_alignments(&var_to_query_entity, &entry.var_entities, &rel_alignments);
                                     record_finest_schema_match(
                                         &mut best_by_source,
-                                        source.clone(),
+                                        entry.source.clone(),
                                         outcome_id.clone(),
                                         grade,
                                         Some(schema.concept.clone()),
-                                        alignments.clone(),
+                                        alignments,
                                     );
                                 }
                             }
@@ -1214,7 +1226,7 @@ impl Pangine {
         if !signature.entity_output && num_classes > 1 {
             let mut exceptions = BTreeMap::<(Vec<Vec<SchemaToken>>, Vec<SchemaToken>), InducedSchema>::new();
             for parent in optima_l1.values() {
-                let parent_sources: BTreeSet<&QuestionSource> = parent.support.values().flat_map(|list| list.iter().map(|(s, _)| s)).collect();
+                let parent_sources: BTreeSet<&QuestionSource> = parent.support.values().flat_map(|list| list.iter().map(|entry| &entry.source)).collect();
                 let mut anchor_weights = BTreeMap::<String, usize>::new();
                 for case in &concrete {
                     if parent_sources.contains(&case.source) {
@@ -1304,9 +1316,30 @@ impl Pangine {
         TargetGroupSchemas { level1, level2, concrete_outcomes }
     }
 
+    fn schema_source_alignments(
+        &mut self,
+        var_to_query_entity: &BTreeMap<usize, ConceptId>,
+        var_to_source_entity: &BTreeMap<usize, ConceptId>,
+        rel_alignments: &[CompletionAlignment],
+    ) -> Vec<CompletionAlignment> {
+        let mut alignments = Vec::with_capacity(var_to_query_entity.len() + rel_alignments.len());
+        for (&var_idx, q_id) in var_to_query_entity {
+            if let Some(case_id) = var_to_source_entity.get(&var_idx) {
+                if q_id != case_id {
+                    alignments.push(CompletionAlignment::new(q_id.clone(), case_id.clone()));
+                }
+            } else {
+                let var_id = self.reference_entity_var(&format!("e{var_idx}"));
+                alignments.push(CompletionAlignment::new(q_id.clone(), var_id));
+            }
+        }
+        alignments.extend(rel_alignments.iter().cloned());
+        alignments
+    }
+
     fn score_candidate_schema(&mut self, tier: SchemaTier, spec: SchemaSpec, ctx: &GroupContext<'_>) -> InducedSchema {
         let concept = self.materialize_schema_concept(&spec.premise, &spec.output_clause);
-        let mut support = BTreeMap::<OutcomeKey, Vec<(QuestionSource, usize)>>::new();
+        let mut support = BTreeMap::<OutcomeKey, Vec<SchemaSupportEntry>>::new();
         let mut outcome_support = BTreeMap::<ConceptId, usize>::new();
         let mut total_support = 0_usize;
 
@@ -1322,8 +1355,10 @@ impl Pangine {
                         continue;
                     }
                 }
+                let var_entities: BTreeMap<usize, ConceptId> =
+                    var_to_ent.into_iter().filter_map(|(var_idx, ent_name)| case.entity_by_key.get(&ent_name).cloned().map(|id| (var_idx, id))).collect();
                 let key = case_outcome_key(case, ctx.signature);
-                support.entry(key).or_default().push((case.source.clone(), case.weight));
+                support.entry(key).or_default().push(SchemaSupportEntry { source: case.source.clone(), weight: case.weight, var_entities });
                 let display_outcome =
                     if let Some(out_var) = spec.entity_output_var { self.reference_entity_var(&format!("e{out_var}")) } else { case.raw_output.clone() };
                 *outcome_support.entry(display_outcome).or_insert(0) += case.weight;
@@ -2022,7 +2057,7 @@ fn loo_bits_on_schema(schema: &InducedSchema, global_prior: &BTreeMap<OutcomeKey
     let mut bits = 0.0_f64;
     for (label, sources) in &schema.support {
         let p0 = global_prior.get(label).copied().unwrap_or(1.0 / m);
-        let label_total: usize = sources.iter().map(|(_, w)| *w).sum();
+        let label_total: usize = sources.iter().map(|entry| entry.weight).sum();
         let c_other = (label_total as f64 - 1.0).max(0.0);
         let n_other = (n_pred - 1.0).max(0.0);
         let p = (c_other + m * p0) / (n_other + m);
@@ -2036,7 +2071,7 @@ fn prior_bits_on_schema(schema: &InducedSchema, global_prior: &BTreeMap<OutcomeK
     let mut bits = 0.0_f64;
     for (label, sources) in &schema.support {
         let p0 = global_prior.get(label).copied().unwrap_or(1.0 / m);
-        let label_total: usize = sources.iter().map(|(_, w)| *w).sum();
+        let label_total: usize = sources.iter().map(|entry| entry.weight).sum();
         bits += (label_total as f64) * (-p0.max(1e-9).log2());
     }
     bits
@@ -2073,8 +2108,10 @@ fn bic_split_margin(parent: &InducedSchema, child: &InducedSchema) -> f64 {
     let mut r_counts = Vec::with_capacity(labels.len());
 
     for label in labels {
-        let p_map: BTreeMap<&QuestionSource, usize> = parent.support.get(label).into_iter().flat_map(|v| v.iter().map(|(s, w)| (s, *w))).collect();
-        let c_map: BTreeMap<&QuestionSource, usize> = child.support.get(label).into_iter().flat_map(|v| v.iter().map(|(s, w)| (s, *w))).collect();
+        let p_map: BTreeMap<&QuestionSource, usize> =
+            parent.support.get(label).into_iter().flat_map(|v| v.iter().map(|entry| (&entry.source, entry.weight))).collect();
+        let c_map: BTreeMap<&QuestionSource, usize> =
+            child.support.get(label).into_iter().flat_map(|v| v.iter().map(|entry| (&entry.source, entry.weight))).collect();
         let pc: usize = p_map.values().sum();
         let cc: usize = c_map.values().sum();
         let rc: usize = p_map.iter().filter(|(s, _)| !c_map.contains_key(*s)).map(|(_, w)| *w).sum();
@@ -2100,7 +2137,7 @@ fn bic_split_margin(parent: &InducedSchema, child: &InducedSchema) -> f64 {
 }
 
 fn support_source_set(schema: &InducedSchema) -> BTreeSet<QuestionSource> {
-    schema.support.values().flat_map(|list| list.iter().map(|(s, _)| s.clone())).collect()
+    schema.support.values().flat_map(|list| list.iter().map(|entry| entry.source.clone())).collect()
 }
 
 fn prune_by_bic_mdl(schemas: Vec<InducedSchema>, global_prior: &BTreeMap<OutcomeKey, f64>, num_classes: usize) -> Vec<InducedSchema> {
