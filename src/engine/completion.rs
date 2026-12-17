@@ -419,6 +419,8 @@ pub enum CompletionGrade {
     /// variables or BIC-verified concrete entities) matches the question with
     /// an intact relational skeleton.
     SchemaL1 {
+        /// Number of binary entity-entity relational edges in the query left unmatched.
+        unmatched_rels: usize,
         /// Number of matched binary entity-entity relational edges.
         matched_rels: usize,
         /// Number of schema premise clauses left unmatched (unary attributes).
@@ -448,6 +450,8 @@ pub enum CompletionGrade {
     /// A consolidated Level-2 Concept schema (entity variables and relation
     /// variables) matches the question with an intact relational skeleton.
     SchemaL2 {
+        /// Number of binary entity-entity relational edges in the query left unmatched.
+        unmatched_rels: usize,
         /// Number of matched binary entity-entity relational edges.
         matched_rels: usize,
         /// Number of schema premise clauses left unmatched (unary attributes).
@@ -463,20 +467,24 @@ pub enum CompletionGrade {
 }
 
 impl CompletionGrade {
-    fn sort_key(self) -> (u8, usize, std::cmp::Reverse<usize>, usize, std::cmp::Reverse<usize>, usize) {
+    fn sort_key(self) -> (u8, usize, usize, u8, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>, usize) {
         use std::cmp::Reverse;
         match self {
-            Self::Exact => (0, 0, Reverse(0), 0, Reverse(0), 0),
-            Self::Composed => (1, 0, Reverse(0), 0, Reverse(0), 0),
-            Self::SchemaL1 { matched_rels, unmatched_clauses, matched_clauses, support } => {
-                (2, 0, Reverse(matched_rels), unmatched_clauses, Reverse(matched_clauses), support)
+            Self::Exact => (0, 0, 0, 0, Reverse(0), Reverse(0), 0),
+            Self::Composed => (1, 0, 0, 0, Reverse(0), Reverse(0), 0),
+            // Anchored structural grades compete on one common specificity scale:
+            // fewer unmatched query edges first, then fewer unmatched clauses,
+            // then sub-tier preference (SchemaL1 < Generalized(0) < ConcretePartial < SchemaL2).
+            Self::SchemaL1 { unmatched_rels, matched_rels, unmatched_clauses, matched_clauses, support } => {
+                (2, unmatched_rels, unmatched_clauses, 0, Reverse(matched_rels), Reverse(matched_clauses), support)
             }
-            Self::Generalized { distance } => (3, distance, Reverse(0), 0, Reverse(0), 0),
-            Self::ConcretePartial { unmatched_rels, unmatched_clauses } => (4, unmatched_rels, Reverse(0), unmatched_clauses, Reverse(0), 0),
-            Self::SchemaL2 { matched_rels, unmatched_clauses, matched_clauses, support } => {
-                (5, 0, Reverse(matched_rels), unmatched_clauses, Reverse(matched_clauses), support)
+            Self::Generalized { distance: 0 } => (2, 0, 0, 1, Reverse(0), Reverse(0), 0),
+            Self::ConcretePartial { unmatched_rels, unmatched_clauses } => (2, unmatched_rels, unmatched_clauses, 2, Reverse(0), Reverse(0), 0),
+            Self::SchemaL2 { unmatched_rels, matched_rels, unmatched_clauses, matched_clauses, support } => {
+                (2, unmatched_rels, unmatched_clauses, 3, Reverse(matched_rels), Reverse(matched_clauses), support)
             }
-            Self::GlobalBackoff => (6, 0, Reverse(0), 0, Reverse(0), 0),
+            Self::Generalized { distance } => (3, distance, 0, 0, Reverse(0), Reverse(0), 0),
+            Self::GlobalBackoff => (4, 0, 0, 0, Reverse(0), Reverse(0), 0),
         }
     }
 
@@ -720,8 +728,9 @@ impl Pangine {
 
     // When any queried memory has consolidated schemas, compute exact/composed
     // matches first, apply relational-skeleton-intact schema matching (`M6`)
-    // deduplicated against exact sources, and fall back to concrete `M4`/`M3`
-    // only for memories not covered by any matching schema.
+    // deduplicated against exact sources, and run concrete `M4`/`M3` fallback
+    // for any memory not fully covered by an exact-fit Level-1 schema—keeping
+    // each concrete experience at its single finest grade across schemas and M4.
     fn complete_percepts_with_schemas(&mut self, sources: &[ConceptId], question: &ConceptId) -> Option<CompletionResult> {
         if !self.valid_question_sources(sources, question) {
             return None;
@@ -742,6 +751,7 @@ impl Pangine {
 
         let (schema_rows, covered_percepts) = self.schema_completions(sources, question, &exact_sources).unwrap_or_default();
         let uncovered: Vec<ConceptId> = sources.iter().filter(|source| !covered_percepts.contains(*source)).cloned().collect();
+        let mut fallback_gen = Vec::new();
         if !uncovered.is_empty() {
             let fallback = if self.selects_partitioned_memory(&uncovered) {
                 self.complete_partitioned(&uncovered, question, true)?
@@ -749,15 +759,18 @@ impl Pangine {
                 let part = self.partial_answer(&uncovered, question, true)?;
                 self.reduce_partial_answers(question, [part], true)?
             };
-            let fallback_gen =
-                fallback.completions.into_iter().filter(|completion| !matches!(completion.grade, CompletionGrade::Exact | CompletionGrade::Composed)).collect();
-            result.add_completions(fallback_gen);
+            fallback_gen
+                .extend(fallback.completions.into_iter().filter(|completion| !matches!(completion.grade, CompletionGrade::Exact | CompletionGrade::Composed)));
             result.skipped_generalizations.extend(fallback.skipped_generalizations);
             result.skipped_generalizations.sort();
             result.skipped_generalizations.dedup();
         }
-        if !schema_rows.is_empty() {
+        if schema_rows.is_empty() {
+            result.add_completions(fallback_gen);
+        } else if fallback_gen.is_empty() {
             result.add_completions(schema_rows);
+        } else {
+            result.add_completions(merge_finest_completions_by_source(schema_rows, fallback_gen, &exact_sources));
         }
         Some(result)
     }
@@ -1769,6 +1782,43 @@ fn join_clause_evidence(products: BTreeSet<Completion>, clause_evidence: &BTreeS
         }
     }
     next
+}
+
+/// Merges schema-derived and concrete fallback completions, deduplicating each
+/// single-source experience to its single finest [`CompletionGrade`] and
+/// excluding sources already proven at [`CompletionGrade::Exact`].
+fn merge_finest_completions_by_source(
+    schema_rows: Vec<Completion>,
+    fallback_rows: Vec<Completion>,
+    exact_sources: &BTreeSet<QuestionSource>,
+) -> Vec<Completion> {
+    let mut best_by_source = BTreeMap::<QuestionSource, (CompletionGrade, Vec<Completion>)>::new();
+    let mut passthrough = Vec::new();
+
+    for completion in schema_rows.into_iter().chain(fallback_rows) {
+        if completion.evidence.len() != 1 {
+            passthrough.push(completion);
+            continue;
+        }
+        let source = completion.evidence[0].question_source().clone();
+        if exact_sources.contains(&source) {
+            continue;
+        }
+        let grade = completion.grade;
+        match best_by_source.entry(source) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert((grade, vec![completion]));
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => match grade.cmp(&slot.get().0) {
+                Ordering::Less => *slot.get_mut() = (grade, vec![completion]),
+                Ordering::Equal => slot.get_mut().1.push(completion),
+                Ordering::Greater => {}
+            },
+        }
+    }
+
+    passthrough.extend(best_by_source.into_values().flat_map(|(_, rows)| rows));
+    passthrough
 }
 
 pub(super) fn question_clauses(question: &ConceptId) -> Vec<ConceptId> {

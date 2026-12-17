@@ -378,8 +378,8 @@ fn encode_grade(pangine: &mut Pangine, grade: CompletionGrade) -> Option<Concept
     match grade {
         CompletionGrade::Exact => None,
         CompletionGrade::Composed => Some(tagged(pangine, COMPOSED, Vec::new())),
-        CompletionGrade::SchemaL1 { matched_rels, unmatched_clauses, matched_clauses, support } => {
-            Some(encode_schema_grade(pangine, SCHEMA_L1, matched_rels, unmatched_clauses, matched_clauses, support))
+        CompletionGrade::SchemaL1 { unmatched_rels, matched_rels, unmatched_clauses, matched_clauses, support } => {
+            Some(encode_schema_grade(pangine, SCHEMA_L1, unmatched_rels, matched_rels, unmatched_clauses, matched_clauses, support))
         }
         CompletionGrade::Generalized { distance } => {
             let distance = encode_unsigned(pangine, distance);
@@ -389,15 +389,24 @@ fn encode_grade(pangine: &mut Pangine, grade: CompletionGrade) -> Option<Concept
             let fields = vec![encode_unsigned(pangine, unmatched_rels), encode_unsigned(pangine, unmatched_clauses)];
             Some(tagged(pangine, CONCRETE_PARTIAL, fields))
         }
-        CompletionGrade::SchemaL2 { matched_rels, unmatched_clauses, matched_clauses, support } => {
-            Some(encode_schema_grade(pangine, SCHEMA_L2, matched_rels, unmatched_clauses, matched_clauses, support))
+        CompletionGrade::SchemaL2 { unmatched_rels, matched_rels, unmatched_clauses, matched_clauses, support } => {
+            Some(encode_schema_grade(pangine, SCHEMA_L2, unmatched_rels, matched_rels, unmatched_clauses, matched_clauses, support))
         }
         CompletionGrade::GlobalBackoff => Some(tagged(pangine, GLOBAL_BACKOFF, Vec::new())),
     }
 }
 
-fn encode_schema_grade(pangine: &mut Pangine, tag: &str, matched_rels: usize, unmatched_clauses: usize, matched_clauses: usize, support: usize) -> ConceptId {
+fn encode_schema_grade(
+    pangine: &mut Pangine,
+    tag: &str,
+    unmatched_rels: usize,
+    matched_rels: usize,
+    unmatched_clauses: usize,
+    matched_clauses: usize,
+    support: usize,
+) -> ConceptId {
     let fields = vec![
+        encode_unsigned(pangine, unmatched_rels),
         encode_unsigned(pangine, matched_rels),
         encode_unsigned(pangine, unmatched_clauses),
         encode_unsigned(pangine, matched_clauses),
@@ -406,9 +415,10 @@ fn encode_schema_grade(pangine: &mut Pangine, tag: &str, matched_rels: usize, un
     tagged(pangine, tag, fields)
 }
 
-fn decode_schema_grade(pangine: &Pangine, field: &ConceptId, tag: &str) -> Option<(usize, usize, usize, usize)> {
-    let [matched_rels, unmatched_clauses, matched_clauses, support] = fixed_fields(pangine, field, tag)?;
+fn decode_schema_grade(pangine: &Pangine, field: &ConceptId, tag: &str) -> Option<(usize, usize, usize, usize, usize)> {
+    let [unmatched_rels, matched_rels, unmatched_clauses, matched_clauses, support] = fixed_fields(pangine, field, tag)?;
     Some((
+        decode_unsigned(pangine, unmatched_rels)?,
         decode_unsigned(pangine, matched_rels)?,
         decode_unsigned(pangine, unmatched_clauses)?,
         decode_unsigned(pangine, matched_clauses)?,
@@ -434,13 +444,13 @@ fn decode_grade<'a>(pangine: &Pangine, optional: &mut std::iter::Peekable<impl I
             unmatched_clauses: decode_unsigned(pangine, unmatched_clauses)?,
         });
     }
-    if let Some(field) = optional.next_if(|field| fixed_fields::<4>(pangine, field, SCHEMA_L1).is_some()) {
-        let (matched_rels, unmatched_clauses, matched_clauses, support) = decode_schema_grade(pangine, field, SCHEMA_L1)?;
-        return Some(CompletionGrade::SchemaL1 { matched_rels, unmatched_clauses, matched_clauses, support });
+    if let Some(field) = optional.next_if(|field| fixed_fields::<5>(pangine, field, SCHEMA_L1).is_some()) {
+        let (unmatched_rels, matched_rels, unmatched_clauses, matched_clauses, support) = decode_schema_grade(pangine, field, SCHEMA_L1)?;
+        return Some(CompletionGrade::SchemaL1 { unmatched_rels, matched_rels, unmatched_clauses, matched_clauses, support });
     }
-    if let Some(field) = optional.next_if(|field| fixed_fields::<4>(pangine, field, SCHEMA_L2).is_some()) {
-        let (matched_rels, unmatched_clauses, matched_clauses, support) = decode_schema_grade(pangine, field, SCHEMA_L2)?;
-        return Some(CompletionGrade::SchemaL2 { matched_rels, unmatched_clauses, matched_clauses, support });
+    if let Some(field) = optional.next_if(|field| fixed_fields::<5>(pangine, field, SCHEMA_L2).is_some()) {
+        let (unmatched_rels, matched_rels, unmatched_clauses, matched_clauses, support) = decode_schema_grade(pangine, field, SCHEMA_L2)?;
+        return Some(CompletionGrade::SchemaL2 { unmatched_rels, matched_rels, unmatched_clauses, matched_clauses, support });
     }
     Some(CompletionGrade::Exact)
 }

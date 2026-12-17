@@ -812,8 +812,11 @@ impl Pangine {
 
     /// Runs `M6` (relational-skeleton-intact partial schema matching) across
     /// consolidated schemas of `percepts`. Returns `Some((completions, covered_percepts))`
-    /// where `covered_percepts` are the Percepts answered via schemas (so
-    /// concrete `M4`/`M3` fallback only needs to run for uncovered Percepts).
+    /// where `covered_percepts` are the Percepts fully covered by an exact-fit
+    /// Level-1 schema (`unmatched_rels == 0 && unmatched_clauses == 0`, so no
+    /// concrete `M4` match can outrank it). Percepts with only partial or
+    /// lower-coverage schema matches still emit their schema completions but
+    /// stay uncovered so `M4` can compete on specificity and deduplicate per source.
     pub(super) fn schema_completions(
         &mut self,
         percepts: &[ConceptId],
@@ -821,6 +824,7 @@ impl Pangine {
         exact_sources: &BTreeSet<QuestionSource>,
     ) -> Option<(Vec<Completion>, BTreeSet<ConceptId>)> {
         let query = self.extract_anchored_query(question)?;
+        let total_q_rels = query.premise_clauses.iter().filter(|clause| is_binary_rel_clause(clause)).count();
         let step_budget = self.partial_step_budget();
         let mut covered_percepts = BTreeSet::new();
         let mut completions = Vec::new();
@@ -846,6 +850,7 @@ impl Pangine {
             // Deduplicate every concrete experience to its single finest matched grade.
             let mut best_by_source = SchemaMatchMap::new();
             let mut matched_any = false;
+            let mut exact_full_l1 = false;
 
             for &(entity_output, group) in &matching_groups {
                 for (schemas, tier, rel_bijection) in [(&group.level1, SchemaTier::Level1, false), (&group.level2, SchemaTier::Level2, true)] {
@@ -855,14 +860,24 @@ impl Pangine {
                         else {
                             continue;
                         };
+                        let unmatched_rels = total_q_rels.saturating_sub(matched_rels);
                         let unmatched_clauses = schema.premise.len().saturating_sub(matched_total);
+                        let is_exact_full_l1 = tier == SchemaTier::Level1 && unmatched_rels == 0 && unmatched_clauses == 0;
                         let grade = match tier {
-                            SchemaTier::Level1 => {
-                                CompletionGrade::SchemaL1 { matched_rels, unmatched_clauses, matched_clauses: matched_total, support: schema.total_support }
-                            }
-                            SchemaTier::Level2 => {
-                                CompletionGrade::SchemaL2 { matched_rels, unmatched_clauses, matched_clauses: matched_total, support: schema.total_support }
-                            }
+                            SchemaTier::Level1 => CompletionGrade::SchemaL1 {
+                                unmatched_rels,
+                                matched_rels,
+                                unmatched_clauses,
+                                matched_clauses: matched_total,
+                                support: schema.total_support,
+                            },
+                            SchemaTier::Level2 => CompletionGrade::SchemaL2 {
+                                unmatched_rels,
+                                matched_rels,
+                                unmatched_clauses,
+                                matched_clauses: matched_total,
+                                support: schema.total_support,
+                            },
                         };
 
                         // Map schema entity variables to query entities and record Level-2
@@ -893,6 +908,7 @@ impl Pangine {
                                 continue;
                             };
                             matched_any = true;
+                            exact_full_l1 |= is_exact_full_l1;
                             for sources in schema.support.values() {
                                 for entry in sources {
                                     if exact_sources.contains(&entry.source) {
@@ -911,6 +927,7 @@ impl Pangine {
                             }
                         } else if !entity_output {
                             matched_any = true;
+                            exact_full_l1 |= is_exact_full_l1;
                             for (outcome_key, sources) in &schema.support {
                                 let OutcomeKey::Vocab(label_name) = outcome_key else {
                                     continue;
@@ -939,7 +956,9 @@ impl Pangine {
             if !matched_any {
                 continue;
             }
-            covered_percepts.insert(percept.clone());
+            if exact_full_l1 {
+                covered_percepts.insert(percept.clone());
+            }
 
             // Coarsest global backoff over concrete vocabulary-label outcomes not
             // already covered by an Exact or finer schema derivation.
@@ -1728,7 +1747,19 @@ fn drop_clause_and_recanonicalize(
         return None;
     }
     let remaining: Vec<&Vec<SchemaToken>> = premise.iter().enumerate().filter(|&(index, _)| index != drop_idx).map(|(_, clause)| clause).collect();
-    let mut reachable_vars = BTreeSet::from([0_usize]);
+    let mut anchor_vars = Vec::new();
+    for token in output_clause {
+        if let SchemaToken::EntityVar(v) = token {
+            if Some(*v) != entity_output_var && !anchor_vars.contains(v) {
+                anchor_vars.push(*v);
+            }
+        }
+    }
+    if anchor_vars.is_empty() {
+        anchor_vars.push(0);
+    }
+
+    let mut reachable_vars: BTreeSet<usize> = anchor_vars.iter().copied().collect();
     let mut kept = vec![false; remaining.len()];
     let mut changed = true;
     while changed {
@@ -1757,7 +1788,11 @@ fn drop_clause_and_recanonicalize(
         }
     }
 
-    let mut var_map = BTreeMap::<usize, usize>::from([(0, 0)]);
+    let mut var_map = BTreeMap::<usize, usize>::new();
+    for v in anchor_vars {
+        let next = var_map.len();
+        var_map.entry(v).or_insert(next);
+    }
     for _ in 0..remaining.len() {
         for clause in &remaining {
             if clause.iter().any(|token| matches!(token, SchemaToken::EntityVar(v) if var_map.contains_key(v))) {

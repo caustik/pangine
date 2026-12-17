@@ -863,6 +863,112 @@ fn consolidate_preserves_concrete_source_alignments_for_r2_continuation() {
     assert!(legacy_r2[&legacy_id].as_f64() > 0.85, "R2 after consolidate must preserve [pin-legacy-sdk] on <legacy-vst>: {}", legacy_r2[&legacy_id]);
 }
 
+#[test]
+fn consolidate_handles_two_anchor_relation_prediction_clauses_without_panicking() {
+    let mut pangine = Pangine::new();
+    for i in 0..4 {
+        must_ref(
+            &mut pangine,
+            &format!("{{kg}} ~= (<h{i}>->[isa]-><m{i}>)(<m{i}>->[affects]-><t{i}>)(<h{i}>->[noise]->[v{i}])(<h{i}>->[rel-to]-><t{i}>->[is]->[affects])"),
+        );
+        must_ref(&mut pangine, &format!("{{kg}} ~= (<t{i}>->[interacts]-><h{i}>)(<h{i}>->[noise]->[v{i}])(<h{i}>->[rel-to]-><t{i}>->[is]->[interacts])"));
+    }
+    let kg = pangine.reference_percept("kg");
+    let summary = pangine.consolidate(&kg).expect("consolidate 2-anchor kg");
+    assert!(summary.level1_schemas() >= 2, "expected 2-anchor schemas: {summary:?}");
+
+    must_ref(&mut pangine, "{kg} @~ (<qh>->[isa]-><qm>)(<qm>->[affects]-><qt>)(<qh>->[rel-to]-><qt>->[is]->{rel})");
+    let dist = readings(&mut pangine, "{rel}");
+    assert_eq!(dist[0].0, "[affects]");
+}
+
+#[test]
+fn degraded_partial_schema_does_not_suppress_closer_concrete_match() {
+    let mut pangine = Pangine::new();
+    // Six uniform positive molecules induce a single pure L1 schema requiring `[el]->[N]` and `[scale]->[rings3]`.
+    for i in 0..6 {
+        must_ref(
+            &mut pangine,
+            &format!(
+                "{{mols}} ~= (<m{i}>->[center]-><c{i}>)(<c{i}>->[double]-><o{i}>)(<c{i}>->[el]->[N])(<m{i}>->[scale]->[rings3])(<m{i}>->[class]->[mutagenic])"
+            ),
+        );
+    }
+    // Two non-mutagenic molecules share the same 2-edge skeleton (`[center]`, `[double]`)
+    // but carry `[el]->[C]` and `[scale]->[rings1]` (too few to form their own BIC schema).
+    for i in 0..2 {
+        must_ref(
+            &mut pangine,
+            &format!(
+                "{{mols}} ~= (<n{i}>->[center]-><nc{i}>)(<nc{i}>->[double]-><no{i}>)(<nc{i}>->[el]->[C])(<n{i}>->[scale]->[rings1])(<n{i}>->[class]->[non-mutagenic])"
+            ),
+        );
+    }
+
+    let mols = pangine.reference_percept("mols");
+    let summary = pangine.consolidate(&mols).expect("consolidate mols");
+    assert!(summary.level1_schemas() >= 1, "expected mutagenic L1 schema: {summary:?}");
+
+    // Querying a non-mutagenic molecule: the `[mutagenic]` schema misses 2 unary attributes
+    // (`unmatched_clauses = 2`), so the closer concrete `[non-mutagenic]` matches must win.
+    must_ref(&mut pangine, "{mols} @~ (<qm>->[center]-><qc>)(<qc>->[double]-><qo>)(<qc>->[el]->[C])(<qm>->[scale]->[rings1])(<qm>->[class]->{neg_out})");
+    let neg_dist = readings(&mut pangine, "{neg_out}");
+    assert_eq!(neg_dist[0].0, "[non-mutagenic]", "degraded partial schema must not override closer concrete match: {neg_dist:?}");
+    let neg_out = must_ref(&mut pangine, "{neg_out}");
+    let neg_poss = pangine.answer_view(&neg_out).unwrap().possibilities(&mut pangine).unwrap();
+    let total_dedup: i64 = neg_poss.iter().map(|p| p.strength().count()).sum();
+    assert_eq!(total_dedup, 8, "every concrete experience must be counted exactly once");
+
+    // Querying a genuine `[mutagenic]` molecule still hits the exact-fit L1 schema.
+    must_ref(&mut pangine, "{mols} @~ (<pm>->[center]-><pc>)(<pc>->[double]-><po>)(<pc>->[el]->[N])(<pm>->[scale]->[rings3])(<pm>->[class]->{pos_out})");
+    let pos_dist = readings(&mut pangine, "{pos_out}");
+    assert_eq!(pos_dist[0].0, "[mutagenic]");
+    assert!(support_grades(&mut pangine, "{pos_out}")[0]
+        .iter()
+        .any(|grade| matches!(grade, CompletionGrade::SchemaL1 { unmatched_rels: 0, unmatched_clauses: 0, .. })));
+}
+
+#[test]
+fn broad_low_coverage_schema_does_not_suppress_finer_concrete_partial_match() {
+    let mut results = Vec::new();
+    for partitions in [1_usize, 3_usize] {
+        let mut pangine = Pangine::new();
+        assert!(pangine.set_partitions(partitions));
+
+        // Eight broad 1-edge examples induce a 1-edge `[isa] -> [general]` L1 schema,
+        // balanced against four `[other]` examples so BIC retains the 1-edge rule.
+        for i in 0..8 {
+            must_ref(&mut pangine, &format!("{{kg}} ~= (<h{i}>->[isa]-><t{i}>)(<h{i}>->[rel-to]-><t{i}>->[is]->[general])"));
+        }
+        for i in 0..4 {
+            must_ref(&mut pangine, &format!("{{kg}} ~= (<oh{i}>->[part-of]-><ot{i}>)(<oh{i}>->[rel-to]-><ot{i}>->[is]->[other])"));
+        }
+        // Two specific multi-edge examples add a 2-hop `[treats]->[prevents]` path -> `[specific]`.
+        for i in 0..2 {
+            must_ref(
+                &mut pangine,
+                &format!("{{kg}} ~= (<sh{i}>->[isa]-><st{i}>)(<sh{i}>->[treats]-><sm{i}>)(<sm{i}>->[prevents]-><st{i}>)(<sh{i}>->[rel-to]-><st{i}>->[is]->[specific])"),
+            );
+        }
+
+        let kg = pangine.reference_percept("kg");
+        let summary = pangine.consolidate(&kg).expect("consolidate kg");
+        assert!(summary.level1_schemas() >= 2, "expected broad L1 schemas: {summary:?}");
+
+        // Query has all 3 edges (`[isa]` + `[treats]` + `[prevents]`): the broad 1-edge schema
+        // leaves 2 query edges unmatched (`unmatched_rels = 2`), so concrete 3-edge matches win.
+        must_ref(&mut pangine, "{kg} @~ (<qh>->[isa]-><qt>)(<qh>->[treats]-><qm>)(<qm>->[prevents]-><qt>)(<qh>->[rel-to]-><qt>->[is]->{rel})");
+        let dist = readings(&mut pangine, "{rel}");
+        assert_eq!(dist[0].0, "[specific]", "broad 1-edge schema must not suppress 3-edge concrete match (partitions={partitions}): {dist:?}");
+        let rel = must_ref(&mut pangine, "{rel}");
+        let poss = pangine.answer_view(&rel).unwrap().possibilities(&mut pangine).unwrap();
+        let total_dedup: i64 = poss.iter().map(|p| p.strength().count()).sum();
+        assert_eq!(total_dedup, 14, "every concrete experience must be counted exactly once");
+        results.push(pangine.debug_console_command("inspect {rel}"));
+    }
+    assert_eq!(results[0], results[1], "mixed schema + concrete fallback must be partition-invariant");
+}
+
 fn support_grades(pangine: &mut Pangine, projection: &str) -> Vec<Vec<CompletionGrade>> {
     let projection = must_ref(pangine, projection);
     let view = pangine.answer_view(&projection).expect("linked answer");
