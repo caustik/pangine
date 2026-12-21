@@ -1,9 +1,9 @@
 [package]
 name = "pangine"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
 authors = ["Aaron Robinson"]
-description = "An experimental language for asking questions of remembered experience, with exact and graded answers that keep their sources"
+description = "An experimental language for asking questions of remembered experience, with bipolar evidence, hierarchical Concept schemas, and source-preserving exact and graded answers"
 readme = "README.md"
 repository = "https://github.com/caustik/pangine"
 homepage = "https://pangine.com"

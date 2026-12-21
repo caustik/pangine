@@ -1,11 +1,11 @@
 use super::{
     choice::Choice,
-    completion::projection_strength,
+    completion::ProjectionMetadata,
     concept_answer::{ConceptAnswer, LiveConceptAnswer},
     interpolation::Probability,
-    CompletionAlignment, CompletionGrade, CompletionResult, ConceptId, Pangine,
+    CompletionAlignment, CompletionGrade, CompletionResult, ConceptId, DerivationKey, Pangine,
 };
-use crate::Relevance;
+use crate::{BipolarEvidence, EpistemicStatus, Relevance};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -84,6 +84,12 @@ impl AnswerView {
         &self.projection
     }
 
+    /// Returns whether this answer carries refuting (`neg > 0`) source
+    /// evidence, activating bipolar Beta/Thompson semantics.
+    pub fn is_bipolar(&self) -> bool {
+        self.answer.result.is_bipolar()
+    }
+
     /// Creates another projection over the same immutable answer.
     pub fn projecting(&self, pangine: &Pangine, projection: ConceptId) -> Option<Self> {
         self.answer.view(pangine, projection)
@@ -115,55 +121,101 @@ impl AnswerView {
             return None;
         }
 
-        let support = pangine.completion_projection_support(&self.answer.result, &self.projection)?;
+        let support = pangine.completion_projection_support_entries(&self.answer.result, &self.projection)?;
         let mut metadata = pangine.completion_projection_metadata(&self.answer.result, &self.projection)?;
         let probabilities = pangine.projection_probabilities(&self.answer.result, &self.projection)?;
-        let mut complete_rows = BTreeMap::new();
-        for completion in &self.answer.result.completions {
-            let value = pangine.instantiate_completion(&self.projection, completion)?;
-            *complete_rows.entry(value).or_insert(0) += 1;
-        }
+        let mut complete_rows = self.complete_row_counts(pangine)?;
 
         let mut possibilities = support
             .into_iter()
             .map(|(value, derivations)| {
-                let strength = projection_strength(&derivations)?;
+                let strength = derivations.values().try_fold(Relevance::EMPTY, |total, (weight, _)| total.checked_add(*weight))?;
+                let evidence = derivations.values().try_fold(BipolarEvidence::ZERO, |total, (_, ev)| total.checked_add(*ev))?;
                 let probability = probabilities.get(&value).copied().unwrap_or(Probability::ZERO);
-                let support = derivations
-                    .into_iter()
-                    .map(|((grade, factor, sources), weight)| {
-                        let (support_alignments, schema) = metadata.remove(&(value.clone(), (grade, factor, sources.clone()))).unwrap_or_default();
-                        AnswerSupport {
-                            grade,
-                            weight,
-                            sources: sources
-                                .into_iter()
-                                .map(|source| AnswerSource { subject: source.subject().clone(), concept: source.concept, relevance: source.relevance })
-                                .collect(),
-                            alignments: support_alignments,
-                            schema,
-                        }
-                    })
-                    .collect();
+                let support = build_answer_support(&value, derivations, &mut metadata);
                 Some(AnswerPossibility {
                     complete_rows: complete_rows.remove(&value).unwrap_or_default(),
                     value,
                     strength,
+                    evidence,
                     support,
                     probability,
                     is_top_tie: false,
                 })
             })
             .collect::<Option<Vec<_>>>()?;
-        possibilities.sort_by_cached_key(|possibility| {
-            (Reverse(possibility.probability), Reverse(possibility.strength), pangine.format_concept(&possibility.value, false))
-        });
+        if self.is_bipolar() {
+            possibilities.sort_by_cached_key(|possibility| {
+                (Reverse(possibility.probability), Reverse(possibility.evidence.strength()), pangine.format_concept(&possibility.value, false))
+            });
+        } else {
+            possibilities.sort_by_cached_key(|possibility| {
+                (Reverse(possibility.probability), Reverse(possibility.strength), pangine.format_concept(&possibility.value, false))
+            });
+        }
 
         let greatest = possibilities.first().map(|possibility| possibility.probability).filter(|probability| !probability.is_zero());
         for possibility in &mut possibilities {
             possibility.is_top_tie = Some(possibility.probability) == greatest;
         }
         Some(possibilities)
+    }
+
+    /// Returns every projected possibility with full Beta posterior diagnostics
+    /// (`alpha`, `beta`, `beta_mean`, `beta_variance`, `wilson_lcb`, and
+    /// [`EpistemicStatus`]), ordered by descending Beta posterior mean, total
+    /// strength, then canonical spelling.
+    ///
+    /// Unlike [`Self::possibilities`], this view always computes Beta
+    /// posteriors (exact Laplace fractions for single-grade answers,
+    /// hierarchical Beta-Witten-Bell for graded `@~` answers) even when every
+    /// source is positive-only.
+    pub fn bipolar_possibilities(&self, pangine: &mut Pangine) -> Option<Vec<BipolarPossibility>> {
+        if !pangine.owns_answer(&self.answer) {
+            return None;
+        }
+
+        let support = pangine.completion_projection_support_entries(&self.answer.result, &self.projection)?;
+        let posteriors = pangine.bipolar_projection_posteriors(&self.answer.result, &self.projection)?;
+        let mut metadata = pangine.completion_projection_metadata(&self.answer.result, &self.projection)?;
+        let mut complete_rows = self.complete_row_counts(pangine)?;
+
+        let mut possibilities = support
+            .into_iter()
+            .map(|(value, derivations)| {
+                let posterior = posteriors.get(&value).copied()?;
+                let support = build_answer_support(&value, derivations, &mut metadata);
+                Some(BipolarPossibility {
+                    complete_rows: complete_rows.remove(&value).unwrap_or_default(),
+                    value,
+                    evidence: posterior.evidence,
+                    alpha: posterior.alpha,
+                    beta: posterior.beta,
+                    probability: posterior.probability,
+                    support,
+                    is_top_tie: false,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+
+        possibilities.sort_by_cached_key(|possibility| {
+            (Reverse(possibility.probability), Reverse(possibility.evidence.strength()), pangine.format_concept(&possibility.value, false))
+        });
+
+        let greatest = possibilities.first().map(|possibility| possibility.probability);
+        for possibility in &mut possibilities {
+            possibility.is_top_tie = Some(possibility.probability) == greatest;
+        }
+        Some(possibilities)
+    }
+
+    fn complete_row_counts(&self, pangine: &mut Pangine) -> Option<BTreeMap<ConceptId, usize>> {
+        let mut complete_rows = BTreeMap::new();
+        for completion in &self.answer.result.completions {
+            let value = pangine.instantiate_completion(&self.projection, completion)?;
+            *complete_rows.entry(value).or_insert(0) += 1;
+        }
+        Some(complete_rows)
     }
 
     /// Returns the Good-Turing probability reserved for an unseen (novel)
@@ -213,17 +265,28 @@ impl AnswerView {
 
     /// Chooses this projection and returns the selected Concept together with
     /// a new answer containing only compatible complete rows.
+    ///
+    /// Positive-only answers pick the highest probability share; bipolar
+    /// answers pick the highest Beta posterior mean.
     pub fn choose(&self, pangine: &mut Pangine) -> Option<AnswerChoice> {
         self.pick(pangine, Choice::MostProbable)
     }
 
-    /// Draws one value of this projection with probability equal to its
-    /// share, as `^~` does, and returns it together with a new answer
-    /// containing only compatible complete rows.
+    /// Chooses the most conservative candidate by maximizing the Wilson score
+    /// lower confidence bound at `z` (for example `z = 1.96` for 95%
+    /// confidence), breaking ties by Beta posterior mean, total strength, then
+    /// canonical spelling.
+    pub fn choose_conservative(&self, pangine: &mut Pangine, z: f64) -> Option<AnswerChoice> {
+        self.pick(pangine, Choice::Conservative(z))
+    }
+
+    /// Draws one value of this projection, as `^~` does, and returns it
+    /// together with a new answer containing only compatible complete rows.
     ///
-    /// A graded answer draws by its interpolated probabilities. Each draw
-    /// advances the engine's generator, which
-    /// [`Pangine::set_sample_seed`] seeds.
+    /// Positive-only answers draw by their exact or interpolated probability
+    /// shares. Bipolar answers draw via deterministic seeded Thompson sampling
+    /// from each candidate's `Beta(alpha, beta)` posterior. Each draw advances
+    /// the engine's generator, which [`Pangine::set_sample_seed`] seeds.
     pub fn sample(&self, pangine: &mut Pangine) -> Option<AnswerChoice> {
         self.pick(pangine, Choice::Sampled)
     }
@@ -254,6 +317,35 @@ impl AnswerView {
     }
 }
 
+fn build_answer_support(
+    value: &ConceptId,
+    derivations: BTreeMap<DerivationKey, (Relevance, BipolarEvidence)>,
+    metadata: &mut ProjectionMetadata,
+) -> Vec<AnswerSupport> {
+    derivations
+        .into_iter()
+        .map(|((grade, factor, sources), (weight, support_evidence))| {
+            let (support_alignments, schema) = metadata.remove(&(value.clone(), (grade, factor, sources.clone()))).unwrap_or_default();
+            AnswerSupport {
+                grade,
+                weight,
+                evidence: support_evidence,
+                sources: sources
+                    .into_iter()
+                    .map(|source| AnswerSource {
+                        subject: source.subject().clone(),
+                        concept: source.concept,
+                        relevance: source.relevance,
+                        evidence: source.evidence,
+                    })
+                    .collect(),
+                alignments: support_alignments,
+                schema,
+            }
+        })
+        .collect()
+}
+
 /// An open-world probability distribution over seen outcomes plus an explicit
 /// Good-Turing novelty event for unseen outcomes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,6 +371,7 @@ impl OpenWorldDistribution {
 pub struct AnswerPossibility {
     value: ConceptId,
     strength: Relevance,
+    evidence: BipolarEvidence,
     complete_rows: usize,
     support: Vec<AnswerSupport>,
     probability: Probability,
@@ -295,6 +388,12 @@ impl AnswerPossibility {
     /// support weights.
     pub fn strength(&self) -> Relevance {
         self.strength
+    }
+
+    /// Returns the exact `(pos, neg)` bipolar evidence behind this value, the
+    /// semiring sum of its support evidence pairs.
+    pub fn evidence(&self) -> BipolarEvidence {
+        self.evidence
     }
 
     /// Returns this value's share of the positive evidence among the
@@ -322,6 +421,95 @@ impl AnswerPossibility {
     }
 }
 
+/// One projected value with full Beta posterior diagnostics from
+/// [`AnswerView::bipolar_possibilities`].
+#[derive(Clone)]
+pub struct BipolarPossibility {
+    value: ConceptId,
+    evidence: BipolarEvidence,
+    alpha: f64,
+    beta: f64,
+    probability: Probability,
+    complete_rows: usize,
+    support: Vec<AnswerSupport>,
+    is_top_tie: bool,
+}
+
+impl BipolarPossibility {
+    /// Returns the projected value.
+    pub fn value(&self) -> &ConceptId {
+        &self.value
+    }
+
+    /// Returns the exact `(pos, neg)` bipolar evidence accumulated behind this value.
+    pub fn evidence(&self) -> BipolarEvidence {
+        self.evidence
+    }
+
+    /// Returns the posterior Beta `alpha` parameter.
+    pub fn alpha(&self) -> f64 {
+        self.alpha
+    }
+
+    /// Returns the posterior Beta `beta` parameter.
+    pub fn beta(&self) -> f64 {
+        self.beta
+    }
+
+    /// Returns the posterior Beta mean `alpha / (alpha + beta)`.
+    pub fn beta_mean(&self) -> f64 {
+        let total = self.alpha + self.beta;
+        if total > 0.0 {
+            self.alpha / total
+        } else {
+            0.5
+        }
+    }
+
+    /// Returns the posterior Beta variance `alpha * beta / (s^2 * (s + 1))`.
+    pub fn beta_variance(&self) -> f64 {
+        let total = self.alpha + self.beta;
+        if total > 0.0 {
+            (self.alpha * self.beta) / (total * total * (total + 1.0))
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns the posterior Beta mean as a deterministic [`Probability`]
+    /// (exact reduced fraction for single-grade answers, 64-bit fixed point for
+    /// multi-grade hierarchical Beta-Witten-Bell answers).
+    pub fn probability(&self) -> Probability {
+        self.probability
+    }
+
+    /// Returns the Wilson score lower confidence bound for `z >= 0` computed
+    /// from this value's exact `(pos, neg)` evidence.
+    pub fn wilson_lcb(&self, z: f64) -> f64 {
+        self.evidence.wilson_lcb(z)
+    }
+
+    /// Returns the epistemic status (`Unknown`, `Supported`, `Demoted`, or `Conflicted`).
+    pub fn status(&self) -> EpistemicStatus {
+        self.evidence.status()
+    }
+
+    /// Returns the number of complete proof-bearing rows projecting this value.
+    pub fn complete_rows(&self) -> usize {
+        self.complete_rows
+    }
+
+    /// Returns the source combinations supporting this value.
+    pub fn support(&self) -> &[AnswerSupport] {
+        &self.support
+    }
+
+    /// Returns whether this value ties for the highest Beta posterior mean.
+    pub fn is_top_tie(&self) -> bool {
+        self.is_top_tie
+    }
+}
+
 /// One combination of sources behind an [`AnswerPossibility`].
 ///
 /// A complete row's own proof weighs the product of its distinct sources'
@@ -333,6 +521,7 @@ impl AnswerPossibility {
 pub struct AnswerSupport {
     grade: CompletionGrade,
     weight: Relevance,
+    evidence: BipolarEvidence,
     sources: Vec<AnswerSource>,
     alignments: Vec<CompletionAlignment>,
     schema: Option<ConceptId>,
@@ -347,6 +536,12 @@ impl AnswerSupport {
     /// Returns the signed evidence this combination supplies.
     pub fn weight(&self) -> Relevance {
         self.weight
+    }
+
+    /// Returns the exact `(pos, neg)` bipolar evidence this combination
+    /// supplies via noisy-AND source joins and adjustment scaling.
+    pub fn evidence(&self) -> BipolarEvidence {
+        self.evidence
     }
 
     /// Returns the distinct sources whose counts multiply into the weight.
@@ -373,6 +568,7 @@ pub struct AnswerSource {
     subject: ConceptId,
     concept: ConceptId,
     relevance: Relevance,
+    evidence: BipolarEvidence,
 }
 
 impl AnswerSource {
@@ -390,6 +586,11 @@ impl AnswerSource {
     /// Returns the evidence count stored on the source Concept.
     pub fn relevance(&self) -> Relevance {
         self.relevance
+    }
+
+    /// Returns the exact `(pos, neg)` bipolar evidence stored on the source Concept.
+    pub fn evidence(&self) -> BipolarEvidence {
+        self.evidence
     }
 }
 

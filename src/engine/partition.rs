@@ -10,8 +10,8 @@
 use super::concept_answer::PartialAnswer;
 use super::transport::ConceptGraph;
 use super::{CompletionResult, ConceptId, ConceptKind, ConceptMap, Pangine};
-use crate::Relevance;
-use std::collections::BTreeSet;
+use crate::BipolarEvidence;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The partition engines behind a coordinator and the memories they hold.
@@ -32,15 +32,15 @@ enum Host {
 /// One unit of work for a partition engine. It holds only plain data, so it
 /// can cross to a worker thread.
 enum Request {
-    /// Adds counts of experiences to a memory. It has no reply.
-    Remember { memory: String, experiences: ConceptGraph, counts: Vec<i64> },
+    /// Adds bipolar counts of experiences to a memory. It has no reply.
+    Remember { memory: String, experiences: ConceptGraph, evidence: Vec<BipolarEvidence> },
     /// Empties a memory. It has no reply.
     Forget { memory: String },
     /// Sets the per-experience alignment search budget for `@~`. It has no reply.
     SetGeneralizationBudget { budget: usize },
     /// Answers a question over memories as a partial answer.
     Answer { memories: Arc<Vec<String>>, question: Arc<ConceptGraph>, graded: bool },
-    /// Returns a memory's experiences and their counts.
+    /// Returns a memory's experiences and their exact bipolar counts.
     Members { memory: String },
     /// Counts the distinct experiences in each memory.
     Sizes,
@@ -48,7 +48,7 @@ enum Request {
 
 enum Reply {
     Part(Option<ConceptGraph>),
-    Members(Option<(ConceptGraph, Vec<i64>)>),
+    Members(Option<(ConceptGraph, Vec<BipolarEvidence>)>),
     Sizes(Vec<(String, usize)>),
 }
 
@@ -116,10 +116,10 @@ impl Host {
 // Runs one request in a partition engine and returns its reply, if it has one.
 fn serve(engine: &mut Pangine, request: Request) -> Option<Reply> {
     match request {
-        Request::Remember { memory, experiences, counts } => {
+        Request::Remember { memory, experiences, evidence } => {
             let memory = engine.reference_percept(&memory);
-            for (experience, count) in engine.import_graphs(&experiences).unwrap_or_default().iter().zip(counts) {
-                engine.add_experience(&memory, experience, Relevance::new(count));
+            for (experience, delta) in engine.import_graphs(&experiences).unwrap_or_default().iter().zip(evidence) {
+                engine.add_bipolar_experience(&memory, experience, delta);
             }
             None
         }
@@ -142,9 +142,8 @@ fn serve(engine: &mut Pangine, request: Request) -> Option<Reply> {
         }
         Request::Members { memory } => {
             let memory = engine.reference_percept(&memory);
-            let (counts, experiences): (Vec<_>, Vec<_>) =
-                engine.get_relevance_map(&memory).into_iter().map(|(count, experience)| (count.count(), experience)).unzip();
-            Some(Reply::Members(engine.export_graphs(&experiences).map(|graph| (graph, counts))))
+            let (evidence, experiences): (Vec<_>, Vec<_>) = engine.get_bipolar_evidence_map(&memory).into_iter().unzip();
+            Some(Reply::Members(engine.export_graphs(&experiences).map(|graph| (graph, evidence))))
         }
         Request::Sizes => Some(Reply::Sizes(engine.memory_sizes())),
     }
@@ -215,19 +214,23 @@ impl Pangine {
             let Some(name) = percept_name(&memory).map(str::to_owned) else {
                 continue;
             };
-            let mut members = ConceptMap::new();
+            let mut members = BTreeMap::new();
             for reply in partitions.broadcast(|| Request::Members { memory: name.clone() }) {
-                let Reply::Members(Some((graph, counts))) = reply else {
+                let Reply::Members(Some((graph, evidence))) = reply else {
                     continue;
                 };
-                for (experience, count) in self.import_graphs(&graph).unwrap_or_default().into_iter().zip(counts) {
-                    members.insert(experience, Relevance::new(count));
+                for (experience, counts) in self.import_graphs(&graph).unwrap_or_default().into_iter().zip(evidence) {
+                    members.insert(experience, counts);
                 }
             }
-            let was_consolidated = self.percept_schemas.contains_key(&memory.index());
-            self.write_memory_copy(&memory, members);
-            if was_consolidated {
-                self.consolidate(&memory);
+            let prior_schema = self.percept_schemas.get(&memory.index()).map(|schemas| schemas.target_relations.clone());
+            let prior_hierarchical = self.percept_hierarchical.get(&memory.index()).map(|hier| (hier.target_relations().cloned(), hier.config()));
+            self.write_memory_copy_bipolar(&memory, members);
+            if let Some(target_relations) = prior_schema {
+                self.consolidate_with_relation_names(&memory, target_relations);
+            }
+            if let Some((target_relations, config)) = prior_hierarchical {
+                self.consolidate_hierarchical_with_names(&memory, target_relations, config);
             }
         }
         self.partitions = Some(partitions);
@@ -252,8 +255,8 @@ impl Pangine {
 
         let mut partitions = Partitions::new(count, threads, self.generalization_step_budget);
         for memory in self.remembered_memories() {
-            let members = self.percept_subconcepts.get(&memory.index()).cloned().unwrap_or_default();
-            self.route_experiences(&mut partitions, &memory, members.iter().map(|(experience, count)| (experience.clone(), *count)));
+            let members = self.memory_bipolar_entries(&memory);
+            self.route_experiences(&mut partitions, &memory, members);
             partitions.memories.insert(memory);
         }
         self.partitions = Some(Box::new(partitions));
@@ -263,15 +266,15 @@ impl Pangine {
     /// Sends an experience this engine just recorded to its partition. A
     /// Percept that becomes a memory brings everything it already holds, as
     /// one engine turns a value into remembered experience.
-    pub(super) fn remember_in_partitions(&mut self, memory: &ConceptId, experience: &ConceptId) {
+    pub(super) fn remember_in_partitions(&mut self, memory: &ConceptId, experience: &ConceptId, delta: BipolarEvidence) {
         let Some(mut partitions) = self.partitions.take() else {
             return;
         };
         if partitions.memories.insert(memory.clone()) {
-            let members = self.percept_subconcepts.get(&memory.index()).cloned().unwrap_or_default();
-            self.route_experiences(&mut partitions, memory, members.iter().map(|(experience, count)| (experience.clone(), *count)));
+            let members = self.memory_bipolar_entries(memory);
+            self.route_experiences(&mut partitions, memory, members);
         } else {
-            self.route_experiences(&mut partitions, memory, [(experience.clone(), Relevance::DEFAULT)]);
+            self.route_experiences(&mut partitions, memory, [(experience.clone(), delta)]);
         }
         self.partitions = Some(partitions);
     }
@@ -362,24 +365,24 @@ impl Pangine {
         partitions.broadcast(|| Request::Sizes).into_iter().map(|reply| if let Reply::Sizes(sizes) = reply { sizes } else { Vec::new() }).collect()
     }
 
-    // Sends experiences, with their counts, to the partitions their spellings
-    // route to.
-    fn route_experiences(&self, partitions: &mut Partitions, memory: &ConceptId, experiences: impl IntoIterator<Item = (ConceptId, Relevance)>) {
+    // Sends experiences, with their bipolar counts, to the partitions their
+    // spellings route to.
+    fn route_experiences(&self, partitions: &mut Partitions, memory: &ConceptId, experiences: impl IntoIterator<Item = (ConceptId, BipolarEvidence)>) {
         let Some(name) = percept_name(memory) else {
             return;
         };
         let mut batches = (0..partitions.len()).map(|_| (Vec::new(), Vec::new())).collect::<Vec<_>>();
-        for (experience, count) in experiences {
-            let (experiences, counts) = &mut batches[route(&self.format_concept(&experience, false), partitions.len())];
+        for (experience, counts) in experiences {
+            let (experiences, evidence) = &mut batches[route(&self.format_concept(&experience, false), partitions.len())];
             experiences.push(experience);
-            counts.push(count.count());
+            evidence.push(counts);
         }
-        for (index, (experiences, counts)) in batches.into_iter().enumerate() {
+        for (index, (experiences, evidence)) in batches.into_iter().enumerate() {
             if experiences.is_empty() {
                 continue;
             }
             if let Some(graph) = self.export_graphs(&experiences) {
-                partitions.tell(index, Request::Remember { memory: name.to_owned(), experiences: graph, counts });
+                partitions.tell(index, Request::Remember { memory: name.to_owned(), experiences: graph, evidence });
             }
         }
     }
@@ -392,7 +395,7 @@ impl Pangine {
             .filter(|percept| {
                 self.is_mutable_percept(percept)
                     && !self.current_value_percepts.contains(&percept.index())
-                    && self.percept_subconcepts.get(&percept.index()).is_some_and(|members| !members.is_empty())
+                    && self.memory_entry_count(percept) > 0
                     && self.live_answer_value(percept).is_none()
             })
             .cloned()
@@ -401,10 +404,7 @@ impl Pangine {
 
     // Counts the distinct experiences in each remembered memory, by name.
     fn memory_sizes(&self) -> Vec<(String, usize)> {
-        self.remembered_memories()
-            .iter()
-            .filter_map(|memory| Some((percept_name(memory)?.to_owned(), self.percept_subconcepts.get(&memory.index())?.len())))
-            .collect()
+        self.remembered_memories().iter().filter_map(|memory| Some((percept_name(memory)?.to_owned(), self.memory_entry_count(memory)))).collect()
     }
 }
 

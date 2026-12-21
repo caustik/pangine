@@ -14,7 +14,7 @@ use super::{
     Completion, CompletionAlignment, CompletionBindingOrigin, CompletionEvidence, CompletionGrade, CompletionOrderedStep, CompletionOrderedWindow,
     CompletionRemainder, CompletionRemainderSide, CompletionResult, CompletionRoute, ConceptId, ConceptKind, Pangine, ProjectionAssignment, QuestionSource,
 };
-use crate::Relevance;
+use crate::{BipolarEvidence, Relevance};
 use std::collections::{BTreeMap, BTreeSet};
 
 const ANSWER: &str = "pangine-answer";
@@ -69,6 +69,8 @@ const LIVE_VALUE: &str = "pangine-answer-live-value";
 const LIVE_NULL: &str = "pangine-answer-live-null";
 const SIGNED_PREFIX: &str = "pangine-answer-i64-";
 const UNSIGNED_PREFIX: &str = "pangine-answer-usize-";
+const U64_PREFIX: &str = "pangine-answer-u64-";
+const BIPOLAR_EVIDENCE: &str = "pangine-answer-bipolar-evidence";
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ConceptAnswer {
@@ -591,18 +593,36 @@ fn encode_source(pangine: &mut Pangine, evidence: &CompletionEvidence) -> Concep
     if evidence.source_relevance() != Relevance::DEFAULT {
         fields.push(encode_signed(pangine, evidence.source_relevance().count()));
     }
+    let bipolar = evidence.source_evidence();
+    if bipolar != BipolarEvidence::from_relevance(evidence.source_relevance()) {
+        let pos = encode_u64(pangine, bipolar.pos());
+        let neg = encode_u64(pangine, bipolar.neg());
+        fields.push(tagged(pangine, BIPOLAR_EVIDENCE, vec![pos, neg]));
+    }
     tagged(pangine, SOURCE, fields)
 }
 
 fn decode_source(pangine: &Pangine, concept: &ConceptId) -> Option<QuestionSource> {
-    let (origin, source, relevance) = match tagged_fields(pangine, concept, SOURCE)? {
-        [origin, source] => (origin, source, Relevance::DEFAULT),
-        [origin, source, relevance] => (origin, source, Relevance::new(decode_signed(pangine, relevance)?)),
-        _ => return None,
+    let fields = tagged_fields(pangine, concept, SOURCE)?;
+    let [origin, source] = <&[ConceptId; 2]>::try_from(fields.get(..2)?).ok()?;
+    let mut optional = fields[2..].iter().peekable();
+    let relevance = match optional.next_if(|field| decode_signed(pangine, field).is_some()) {
+        Some(field) => Relevance::new(decode_signed(pangine, field)?),
+        None => Relevance::DEFAULT,
     };
+    let evidence = match optional.next_if(|field| fixed_fields::<2>(pangine, field, BIPOLAR_EVIDENCE).is_some()) {
+        Some(field) => {
+            let [pos, neg] = fixed_fields(pangine, field, BIPOLAR_EVIDENCE)?;
+            BipolarEvidence::new(decode_u64(pangine, pos)?, decode_u64(pangine, neg)?)
+        }
+        None => BipolarEvidence::from_relevance(relevance),
+    };
+    if optional.next().is_some() {
+        return None;
+    }
     if let Some([percept]) = fixed_fields(pangine, origin, PERCEPT_SOURCE) {
-        Some(QuestionSource::from_percept(percept.clone(), source.clone(), relevance))
-    } else if tagged_fields(pangine, origin, SUBJECT_SOURCE)?.is_empty() && relevance == Relevance::DEFAULT {
+        Some(QuestionSource::from_percept_with_evidence(percept.clone(), source.clone(), relevance, evidence))
+    } else if tagged_fields(pangine, origin, SUBJECT_SOURCE)?.is_empty() && relevance == Relevance::DEFAULT && evidence == BipolarEvidence::ONE {
         Some(QuestionSource::from_subject(source.clone()))
     } else {
         None
@@ -698,6 +718,14 @@ fn encode_unsigned(pangine: &mut Pangine, value: usize) -> ConceptId {
 
 fn decode_unsigned(pangine: &Pangine, concept: &ConceptId) -> Option<usize> {
     pangine.get_name(concept)?.strip_prefix(UNSIGNED_PREFIX)?.parse().ok()
+}
+
+fn encode_u64(pangine: &mut Pangine, value: u64) -> ConceptId {
+    pangine.reference_named(&format!("{U64_PREFIX}{value}")).expect("nonempty u64 value")
+}
+
+fn decode_u64(pangine: &Pangine, concept: &ConceptId) -> Option<u64> {
+    pangine.get_name(concept)?.strip_prefix(U64_PREFIX)?.parse().ok()
 }
 
 fn encode_index_path(pangine: &mut Pangine, path: &[usize]) -> ConceptId {
@@ -1161,6 +1189,39 @@ mod tests {
         assert_eq!(must_ref(&mut pangine, "${animal}"), must_ref(&mut pangine, "x8[cat]x7[dog]"));
         assert_eq!(must_ref(&mut pangine, "^{animal}"), must_ref(&mut pangine, "[cat]"));
         assert_eq!(must_ref(&mut pangine, "${food}"), must_ref(&mut pangine, "x3[fish]x5[milk]"));
+    }
+
+    #[test]
+    fn bipolar_live_answer_round_trips_losslessly_via_graph_transport() {
+        let mut source = Pangine::new();
+        for _ in 0..5 {
+            must_ref(&mut source, "{memory} ~= [k]->[strong]");
+        }
+        for _ in 0..2 {
+            must_ref(&mut source, "{memory} ~- [k]->[strong]");
+        }
+        for _ in 0..4 {
+            must_ref(&mut source, "{memory} ~= [k]->[split]");
+            must_ref(&mut source, "{memory} ~- [k]->[split]");
+        }
+        for _ in 0..3 {
+            must_ref(&mut source, "{memory} ~- [k]->[weak]");
+        }
+        must_ref(&mut source, "{memory} @ [k]->{choice}");
+        let choice = source.reference_percept("choice");
+        let encoded = source.linked_answer_value(&choice).expect("live answer value");
+        let graph = source.export_graph(&encoded).expect("export graph");
+
+        let mut target = Pangine::new();
+        let imported = target.import_graph(&graph).expect("import graph");
+        assert!(target.install_answer_value(&imported));
+        let target_choice = target.reference_percept("choice");
+        let view = target.answer_view(&target_choice).expect("imported answer view");
+        let by_name: BTreeMap<String, BipolarEvidence> =
+            view.possibilities(&mut target).expect("possibilities").into_iter().map(|p| (target.format_concept(p.value(), false), p.evidence())).collect();
+        assert_eq!(by_name.get("[strong]"), Some(&BipolarEvidence::new(5, 2)));
+        assert_eq!(by_name.get("[split]"), Some(&BipolarEvidence::new(4, 4)));
+        assert_eq!(by_name.get("[weak]"), Some(&BipolarEvidence::new(0, 3)));
     }
 
     fn weighted_animals() -> Pangine {

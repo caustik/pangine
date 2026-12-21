@@ -1,12 +1,13 @@
 use super::concept_answer::PartialAnswer;
 use super::interpolation::{
-    displayed_shares, interpolated_continuation, interpolated_open_world, interpolated_probabilities, summed_probabilities, ContinuationLevel, Probability,
+    bipolar_posteriors, displayed_shares, interpolated_continuation, interpolated_open_world, interpolated_probabilities, summed_probabilities,
+    BipolarPosterior, ContinuationLevel, Probability,
 };
 use super::{
-    choice::Choice, CompletionProjectionSupport, CompletionSupport, ConceptId, ConceptKind, ConceptMap, DerivationKey, Pangine, ProjectionAssignment,
-    QuestionSelector, QuestionSource, QuestionSourceView,
+    choice::Choice, CompletionProjectionSupport, CompletionProjectionSupportEntries, CompletionSupport, CompletionSupportEntries, ConceptId, ConceptKind,
+    ConceptMap, DerivationKey, Pangine, ProjectionAssignment, QuestionSelector, QuestionSource, QuestionSourceView,
 };
-use crate::Relevance;
+use crate::{BipolarEvidence, Relevance};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -268,6 +269,13 @@ impl CompletionEvidence {
     /// Direct ordinary Concepts have default relevance.
     pub fn source_relevance(&self) -> Relevance {
         self.source.source_view.source.relevance
+    }
+
+    /// Returns the exact `(pos, neg)` bipolar evidence of the source Concept.
+    ///
+    /// Direct ordinary Concepts carry [`BipolarEvidence::ONE`].
+    pub fn source_evidence(&self) -> BipolarEvidence {
+        self.source.source_view.source.evidence
     }
 
     /// Returns the recursive source view matched by the clause.
@@ -602,6 +610,11 @@ impl Completion {
     pub(super) fn is_exact(&self) -> bool {
         self.grade == CompletionGrade::Exact && self.adjustments.iter().all(|adjustment| adjustment.grade == CompletionGrade::Exact)
     }
+
+    /// Returns whether any source behind this row carries refuting (`neg > 0`) evidence.
+    pub(super) fn has_negative_source(&self) -> bool {
+        self.derivations().any(|(_, _, evidence, _, _)| evidence.iter().any(|fragment| fragment.source_evidence().has_negative()))
+    }
 }
 
 /// A structural question and all of its proof-bearing correlated groundings.
@@ -625,6 +638,12 @@ impl CompletionResult {
     /// Returns every proof-bearing correlated grounding in canonical order.
     pub fn completions(&self) -> &[Completion] {
         &self.completions
+    }
+
+    /// Returns whether any source across this result carries refuting (`neg > 0`)
+    /// evidence, activating bipolar Beta/Thompson semantics.
+    pub fn is_bipolar(&self) -> bool {
+        self.completions.iter().any(Completion::has_negative_source)
     }
 
     /// Returns whether any remembered experience exceeded the per-experience
@@ -716,7 +735,8 @@ impl Pangine {
     // Otherwise this engine answers as the only partition: it maps the
     // question over its own experience and reduces that one partial answer.
     fn complete_percepts(&mut self, sources: &[ConceptId], question: &ConceptId, graded: bool) -> Option<CompletionResult> {
-        if graded && sources.iter().any(|source| self.percept_schemas.contains_key(&source.index())) {
+        if graded && sources.iter().any(|source| self.percept_schemas.contains_key(&source.index()) || self.percept_hierarchical.contains_key(&source.index()))
+        {
             return self.complete_percepts_with_schemas(sources, question);
         }
         if self.selects_partitioned_memory(sources) {
@@ -726,11 +746,12 @@ impl Pangine {
         self.reduce_partial_answers(question, [part], graded)
     }
 
-    // When any queried memory has consolidated schemas, compute exact/composed
-    // matches first, apply relational-skeleton-intact schema matching (`M6`)
-    // deduplicated against exact sources, and run concrete `M4`/`M3` fallback
-    // for any memory not fully covered by an exact-fit Level-1 schema—keeping
-    // each concrete experience at its single finest grade across schemas and M4.
+    // When any queried memory has consolidated schemas or an opt-in
+    // hierarchical motif index, compute exact/composed matches first, run
+    // hierarchical motif matching for any chunked memory, apply flat schema
+    // matching (`M6`) for remaining consolidated memories, and run concrete
+    // `M4`/`M3` fallback for any uncovered memory—keeping each concrete
+    // experience at its single finest grade across schemas and M4.
     fn complete_percepts_with_schemas(&mut self, sources: &[ConceptId], question: &ConceptId) -> Option<CompletionResult> {
         if !self.valid_question_sources(sources, question) {
             return None;
@@ -749,8 +770,15 @@ impl Pangine {
             .flat_map(|completion| completion.evidence.iter().map(|fragment| fragment.question_source().clone()))
             .collect();
 
-        let (schema_rows, covered_percepts) = self.schema_completions(sources, question, &exact_sources).unwrap_or_default();
-        let uncovered: Vec<ConceptId> = sources.iter().filter(|source| !covered_percepts.contains(*source)).cloned().collect();
+        let (hier_rows, hier_covered) = self.hierarchical_completions(sources, question, &exact_sources).unwrap_or_default();
+        let remaining_sources: Vec<ConceptId> = sources.iter().filter(|source| !hier_covered.contains(*source)).cloned().collect();
+
+        let (schema_rows, schema_covered) = if remaining_sources.is_empty() {
+            (Vec::new(), BTreeSet::new())
+        } else {
+            self.schema_completions(&remaining_sources, question, &exact_sources).unwrap_or_default()
+        };
+        let uncovered: Vec<ConceptId> = remaining_sources.into_iter().filter(|source| !schema_covered.contains(source)).collect();
         let mut fallback_gen = Vec::new();
         if !uncovered.is_empty() {
             let fallback = if self.selects_partitioned_memory(&uncovered) {
@@ -764,6 +792,9 @@ impl Pangine {
             result.skipped_generalizations.extend(fallback.skipped_generalizations);
             result.skipped_generalizations.sort();
             result.skipped_generalizations.dedup();
+        }
+        if !hier_rows.is_empty() {
+            result.add_completions(hier_rows);
         }
         if schema_rows.is_empty() {
             result.add_completions(fallback_gen);
@@ -803,9 +834,9 @@ impl Pangine {
     fn collect_concrete_sources(&self, sources: &[ConceptId]) -> Vec<QuestionSource> {
         let mut concrete = Vec::new();
         for percept in sources {
-            if let Some(subconcepts) = self.question_source_map(percept) {
-                for (concept, relevance) in subconcepts {
-                    concrete.push(QuestionSource::from_percept(percept.clone(), concept, relevance));
+            if let Some(entries) = self.question_source_entries(percept) {
+                for (concept, (relevance, evidence)) in entries {
+                    concrete.push(QuestionSource::from_percept_with_evidence(percept.clone(), concept, relevance, evidence));
                 }
             }
         }
@@ -1082,13 +1113,37 @@ impl Pangine {
         self.completion_support_by(result, |pangine, completion| pangine.instantiate_completion_inner(template, &completion.assignment))
     }
 
+    /// Weighs every projected value with both its legacy signed [`Relevance`]
+    /// weight and its exact [`BipolarEvidence`] semiring count pair.
+    pub(super) fn completion_projection_support_entries(
+        &mut self,
+        result: &CompletionResult,
+        template: &ConceptId,
+    ) -> Option<CompletionProjectionSupportEntries> {
+        self.completion_support_entries_by(result, |pangine, completion| pangine.instantiate_completion_inner(template, &completion.assignment))
+    }
+
     // Weighs the derivations of every complete row under the value it gives.
     fn completion_support_by<K: Ord>(
         &mut self,
         result: &CompletionResult,
-        mut value: impl FnMut(&mut Self, &Completion) -> Option<K>,
+        value: impl FnMut(&mut Self, &Completion) -> Option<K>,
     ) -> Option<CompletionSupport<K>> {
-        let mut support = CompletionSupport::new();
+        let entries = self.completion_support_entries_by(result, value)?;
+        Some(
+            entries
+                .into_iter()
+                .map(|(candidate, derivations)| (candidate, derivations.into_iter().map(|(key, (weight, _))| (key, weight)).collect()))
+                .collect(),
+        )
+    }
+
+    fn completion_support_entries_by<K: Ord>(
+        &mut self,
+        result: &CompletionResult,
+        mut value: impl FnMut(&mut Self, &Completion) -> Option<K>,
+    ) -> Option<CompletionSupportEntries<K>> {
+        let mut support = CompletionSupportEntries::<K>::new();
         let mut weighed = BTreeSet::new();
         for completion in &result.completions {
             let candidate = value(self, completion)?;
@@ -1099,8 +1154,11 @@ impl Pangine {
                     continue;
                 }
                 let weight = sources.iter().try_fold(factor, |weight, source| weight.checked_mul(source.relevance))?;
-                let total = candidate_support.entry((grade, factor, sources)).or_insert(Relevance::EMPTY);
-                *total = total.checked_add(weight)?;
+                let joined_bipolar = sources.iter().try_fold(BipolarEvidence::ONE, |acc, source| acc.checked_join(source.evidence))?;
+                let scaled_bipolar = joined_bipolar.scale_by_relevance(factor)?;
+                let total = candidate_support.entry((grade, factor, sources)).or_insert((Relevance::EMPTY, BipolarEvidence::ZERO));
+                total.0 = total.0.checked_add(weight)?;
+                total.1 = total.1.checked_add(scaled_bipolar)?;
             }
         }
         Some(support)
@@ -1128,12 +1186,18 @@ impl Pangine {
         Some(grouped.into_iter().map(|(key, (alignments, schema))| (key, (alignments.into_iter().collect(), schema))).collect())
     }
 
-    /// Reads each projected value's probability. An exact answer reads plain
-    /// shares of the projected evidence. A graded answer is interpolated once
-    /// over its complete rows, and each projected value adds the probabilities
-    /// of the rows that give it, so reading one output agrees with reading
-    /// them all.
+    /// Reads each projected value's probability.
+    ///
+    /// Positive-only answers keep exact relative-frequency shares (and
+    /// Witten-Bell interpolation over complete rows for graded `@~` answers).
+    /// Bipolar answers (those carrying refuting `~-` source evidence) read each
+    /// projected value's Beta posterior mean, using hierarchical
+    /// Beta-Witten-Bell pooling across grades for `@~`.
     pub(super) fn projection_probabilities(&mut self, result: &CompletionResult, template: &ConceptId) -> Option<BTreeMap<ConceptId, Probability>> {
+        if result.is_bipolar() {
+            let posteriors = self.bipolar_projection_posteriors(result, template)?;
+            return Some(posteriors.into_iter().map(|(value, posterior)| (value, posterior.probability)).collect());
+        }
         if result.completions.iter().all(Completion::is_exact) {
             return interpolated_probabilities(&self.completion_projection_support(result, template)?);
         }
@@ -1144,6 +1208,13 @@ impl Pangine {
             projected.entry(value).or_default().push(probability);
         }
         summed_probabilities(&projected)
+    }
+
+    /// Computes each projected value's Beta posterior `(alpha, beta, probability)`
+    /// from its exact `(pos, neg)` evidence across completion grades.
+    pub(super) fn bipolar_projection_posteriors(&mut self, result: &CompletionResult, template: &ConceptId) -> Option<BTreeMap<ConceptId, BipolarPosterior>> {
+        let support = self.completion_projection_support_entries(result, template)?;
+        bipolar_posteriors(&support)
     }
 
     /// Reads each projected value's open-world probability together with the
@@ -1297,8 +1368,13 @@ impl Pangine {
         template: &ConceptId,
         choice: Choice,
     ) -> Option<(ConceptId, CompletionResult)> {
-        let probabilities = self.projection_probabilities(result, template)?;
-        let selected = self.select_projection_candidate(probabilities, choice)?;
+        let selected = if matches!(choice, Choice::Conservative(_)) || result.is_bipolar() {
+            let posteriors = self.bipolar_projection_posteriors(result, template)?;
+            self.select_bipolar_candidate(posteriors, choice)?
+        } else {
+            let probabilities = self.projection_probabilities(result, template)?;
+            self.select_projection_candidate(probabilities, choice)?
+        };
         let mut result = result.clone();
         result.completions.retain(|completion| self.instantiate_completion_inner(template, &completion.assignment).as_ref() == Some(&selected));
         (!result.completions.is_empty()).then_some((selected, result))
@@ -1787,7 +1863,7 @@ fn join_clause_evidence(products: BTreeSet<Completion>, clause_evidence: &BTreeS
 /// Merges schema-derived and concrete fallback completions, deduplicating each
 /// single-source experience to its single finest [`CompletionGrade`] and
 /// excluding sources already proven at [`CompletionGrade::Exact`].
-fn merge_finest_completions_by_source(
+pub(super) fn merge_finest_completions_by_source(
     schema_rows: Vec<Completion>,
     fallback_rows: Vec<Completion>,
     exact_sources: &BTreeSet<QuestionSource>,

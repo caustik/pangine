@@ -10,8 +10,9 @@ mod engine;
 mod relevance;
 
 pub use engine::{
-    Answer, AnswerChoice, AnswerPossibility, AnswerSource, AnswerSupport, AnswerView, Completion, CompletionAlignment, CompletionEvidence, CompletionGrade,
-    CompletionRemainder, CompletionRemainderSide, CompletionResult, ConceptConstructionError, ConceptId, ConceptKind, ConceptSchemaView, ConsolidationSummary,
-    OpenWorldDistribution, Pangine, ParseError, ParseResult, PerceptUpdateError, Probability, SchemaTier, GLOBAL_PERCEPT_NAME,
+    Answer, AnswerChoice, AnswerPossibility, AnswerSource, AnswerSupport, AnswerView, BipolarPossibility, ChunkConfig, Completion, CompletionAlignment,
+    CompletionEvidence, CompletionGrade, CompletionRemainder, CompletionRemainderSide, CompletionResult, ConceptConstructionError, ConceptId, ConceptKind,
+    ConceptSchemaView, ConsolidationSummary, HierarchicalSummary, MotifView, OpenWorldDistribution, Pangine, ParseError, ParseResult, PerceptUpdateError,
+    Probability, SchemaTier, GLOBAL_PERCEPT_NAME,
 };
-pub use relevance::Relevance;
+pub use relevance::{BipolarEvidence, EpistemicStatus, Relevance};

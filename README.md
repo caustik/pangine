@@ -1,6 +1,6 @@
 # Pangine
 
-Pangine is an experimental language for writing experience as simple shapes and asking questions of it. It distinguishes entities from vocabulary, consolidates recurring patterns into inspectable variable-bearing Concept schemas, answers exactly or with graded partial and schema-backed matches, and keeps the concrete sources behind every answer.
+Pangine is an experimental language for writing confirming and refuting experience as simple shapes and asking questions of it. It distinguishes entities from vocabulary, tracks exact `(pos, neg)` bipolar evidence with Beta/Thompson choice, consolidates recurring patterns and hierarchical BIC motifs into inspectable variable-bearing Concept schemas, answers exactly or with graded partial and schema-backed matches, and keeps the concrete sources behind every answer.
 
 Created by [Aaron (`caustik`)](https://github.com/caustik) and released by APU Software, LLC.
 
@@ -99,7 +99,27 @@ An answer reads these counts as probabilities. Each value's probability is its s
 
 A row joined from separate experiences weighs the product of their counts, the number of ways to assemble it from what Pangine remembers. If `{knowledge}` in the Socrates example above held `[Socrates]->[is-a]->[human]` three times, `mortal` would carry three units of evidence. One experience that proves several parts of a row was observed whole, so it counts once.
 
-`^{answer}` chooses the most probable value, the one with the greatest positive count, and uses canonical order to break a tie. Evidence can be negative: an inverted member such as `![tea]` counts minus one, and `@-=` subtracts matching evidence from an answer. A value whose evidence is zero or negative has probability zero and is never chosen. When no value has positive evidence, `^` returns `[]`.
+`^{answer}` chooses the most probable value, the one with the greatest positive count, and uses canonical order to break a tie. On positive-only answers, evidence can still be subtracted through `@-=` or inverted members (`![tea]`), where a value whose evidence is zero or negative has probability zero and is never chosen.
+
+For outcomes that can both succeed and fail, Pangine 3.0 also provides `{memory} ~- expression` to record a **refuting (negative) experience** alongside `{memory} ~= expression` without cancelling it out of the index. Each remembered experience keeps an exact `(pos, neg)` `BipolarEvidence` pair:
+
+- **Unknown `(0, 0)`**, **Supported** (`pos > neg`), **Demoted** (`neg > pos`), and **Conflicted** (`pos == neg > 0`, or both sides above 25% with total strength `>= 4`) stay distinct—so `[5 worked, 5 failed]` is never confused with `[0 worked, 0 failed]`.
+- Joining two bipolar sources uses the exact noisy-AND commutative semiring `(p1*p2, p1*n2 + n1*p2 + n1*n2)` so two refuting chains never invert into fake positive support (`(-1) * (-1) != +1`), while remaining 100% partition-invariant.
+- On bipolar answers, `^` maximizes the `Beta(pos + 1, neg + 1)` posterior mean (pooled across grades via hierarchical Beta-Witten-Bell on `@~`), `AnswerView::choose_conservative(z)` maximizes the conservative Wilson score lower bound, and `^~` runs **deterministic seeded Thompson sampling** directly from each candidate's `Beta(alpha, beta)` posterior. Plain Concept algebra (`[A]![A] = []`) is completely unchanged.
+
+```text
+command> {fixes} ~= [err]->[steady]
+command> {fixes} ~= [err]->[steady]
+command> {fixes} ~= [err]->[steady]
+command> {fixes} ~- [err]->[flaky]
+command> {fixes} ~= [err]->[flaky]
+command> {fixes} @ [err]->{pick}
+command> inspect {pick}
+  * +3/-0, p=4/5 (supported), 1 row: [steady]
+      +3/-0 from {fixes}: [err]->[steady]
+    +1/-1, p=1/2 (conflicted), 1 row: [flaky]
+      +1/-1 from {fixes}: [err]->[flaky]
+```
 
 `^~{choice}` draws a value instead, with probability equal to its share, so tea comes up with probability 2/5 and coffee 3/5:
 
@@ -212,7 +232,11 @@ command> ${who}
   <Kim>
 ```
 
-Schemas are derived indexes over concrete experience, not copies of it: `inspect` reports both the schema Concept that matched and the concrete experiences proving it, counting each experience once at its finest matching grade. Anchored schema matches and concrete partial matches compete on one specificity scale (fewest unmatched query relational edges, then fewest unmatched clauses, with exact-fit Level-1 schemas winning ties), so a broad or partial schema never silences a closer concrete precedent. Mutating a memory clears stale schemas until `consolidate` is called again. For open-world and skewed-context calibration, Rust's `AnswerView` also exposes Good-Turing novelty escape (`novelty_probability` and `open_world_probabilities`, shown as `(novel)` in `inspect` when global backoff has single-count outcomes) and explicit-scope Kneser-Ney continuation weighting (`continuation_probabilities`).
+Schemas are derived indexes over concrete experience, not copies of it: `inspect` reports both the schema Concept that matched and the concrete experiences proving it, counting each experience once at its finest matching grade. Anchored schema matches and concrete partial matches compete on one specificity scale (fewest unmatched query relational edges, then fewest unmatched clauses, with exact-fit Level-1 schemas winning ties), so a broad or partial schema never silences a closer concrete precedent. `consolidate {memory} [rel]...` (or `Pangine::consolidate_relations` in Rust) scopes consolidation to specific target relations, avoiding wasted schemas on background attributes.
+
+For large symmetric graphs (such as full uncropped molecular graphs with 50+ clauses), Pangine 3.0 adds opt-in **two-pass hierarchical BIC motif chunking** via `chunk {memory} [rel]` and `motifs {memory}` (or `Pangine::consolidate_hierarchical` / `Pangine::motifs` in Rust). Pass 1 discovers class-predictive local motifs `[M0]..[M{k-1}]` as inspectable variable-bearing Concepts pruned by Schwarz BIC; Pass 2 deterministically re-expresses each graph in terms of those motifs and their overlaps; Pass 3 consolidates compositional schemas over the compact motif graph while keeping full tethered provenance back to every concrete source experience and its exact `(pos, neg)` evidence.
+
+Mutating a memory clears stale schemas and motifs until consolidation runs again. For open-world and skewed-context calibration, Rust's `AnswerView` also exposes Good-Turing novelty escape (`novelty_probability` and `open_world_probabilities`, shown as `(novel)` in `inspect` when global backoff has single-count outcomes) and explicit-scope Kneser-Ney continuation weighting (`continuation_probabilities`).
 
 Probabilities stay exact fractions while their arithmetic fits in 128 bits, which covers every example here. A large graded answer can need more. When `$` would need shares too large for its 64-bit evidence counts, it shows millionths, rounded to add up to one million, and past 128 bits the interpolation continues in fixed point. `inspect` prints a probability as a fraction, or as a six-place decimal when its denominator is above one million or it was computed in fixed point. Every step uses integer arithmetic, so the console and the browser compute the same values.
 
@@ -359,7 +383,8 @@ In Rust, `set_partitions`, `partition_count`, `drop_partition`, and `partition_o
 | `{memory} -= expression` | Subtract a value |
 | `{memory} *= expression` | Merge direct members into the value |
 | `{memory} /= expression` | Merge inverted direct members into the value |
-| `{memory} ~= expression` | Capture assigned inputs and remember one experience |
+| `{memory} ~= expression` | Capture assigned inputs and remember one confirming experience (`+1` positive) |
+| `{memory} ~- expression` | Capture assigned inputs and remember one refuting experience (`+1` negative) without cancelling |
 | `subject @ question` | Fill blanks from a Concept or one or more Percepts |
 | `subject @~ question` | Ask the same question, also composing parts, matching connected partial subgraphs, generalizing from similar cases, and applying consolidated schemas |
 | `{target} @+= {evidence}` | Add the evidence of matching rows from another linked answer |
@@ -370,7 +395,7 @@ In Rust, `set_partitions`, `partition_count`, `drop_partition`, and `partition_o
 | `^~operand` | Draw one result by probability and update every linked output |
 | `${*}` | Inspect the ordinary Concepts currently live in the engine |
 
-At the interactive CLI prompt and in the pangine.com workbench, `inspect operand` lists each linked possibility from most to least probable, with its evidence count, probability, and complete-row count, the sources behind that evidence with their signed weights and any composed, generalized, partial, or schema rows marked (plus `(novel)` when global backoff has single-count outcomes), and all current top ties. `consolidate {memory}` and `schemas {memory}` induce and list Level-1/Level-2 Concept schemas for one memory Percept, `seed n` restarts the generator that `^~` draws from, `partitions n` and `drop partition k` divide remembered experience and lose a partition, and `help` prints the console reference. They are console commands, not `.pae` syntax.
+At the interactive CLI prompt and in the pangine.com workbench, `inspect operand` lists each linked possibility from most to least probable, with its evidence count (or `+pos/-neg`, Beta posterior `p=...`, and epistemic status on bipolar answers), probability, and complete-row count, the sources behind that evidence with their weights and any composed, generalized, partial, or schema rows marked (plus `(novel)` when global backoff has single-count outcomes), and all current top ties. `consolidate {memory} [rel]...` and `schemas {memory}` induce and list Level-1/Level-2 Concept schemas for one memory Percept (optionally scoped to target relations), `chunk {memory} [rel]` and `motifs {memory}` run and inspect two-pass BIC hierarchical motif chunking, `seed n` restarts the generator that `^~` draws from, `partitions n` and `drop partition k` divide remembered experience and lose a partition, and `help` prints the console reference. They are console commands, not `.pae` syntax.
 
 More on pangine.com:
 
@@ -379,15 +404,15 @@ More on pangine.com:
 - [demos](https://pangine.com/demos.html), graded questions you can change in the browser and memory you can divide among partitions;
 - [how it works](https://pangine.com/how-it-works.html), how the engine stores experience and computes its answers;
 - [related work](https://pangine.com/related-work.html), where Pangine sits among the systems it borrows from or resembles;
-- [history](https://pangine.com/history.html), from the first C++ version in 2007 to 1.0.
+- [history](https://pangine.com/history.html), from the first C++ version in 2007 to 3.0.
 
 ## Current scope
 
-Pangine 2.0 includes the parser, canonical Concept graph (with distinct vocabulary, entity, and schema-variable Concepts), mutable Percepts, a read-only global view, remembered experience that can be divided among partition engines, structural questions, bounded graded completion with 1-to-1 entity bijection, connected partial matching, explicit BIC-pruned Level-1/Level-2 Concept schema consolidation, recursive answer respecialization, Good-Turing novelty probability and explicit-scope Kneser-Ney continuation weighting, correlated answer rows, visible shared answers, immutable Rust Answer values, collapse, grouped input updates, a console that can run commands interactively or from a file, and a browser-local WebAssembly workbench.
+Pangine 3.0 includes the parser, canonical Concept graph (with distinct vocabulary, entity, and schema-variable Concepts), mutable Percepts, a read-only global view, confirming (`~=`) and refuting (`~-`) remembered experience with exact `(pos, neg)` bipolar evidence and noisy-AND semiring joins, remembered experience that can be divided among partition engines, structural questions, bounded graded completion with 1-to-1 entity bijection, connected partial matching, explicit BIC-pruned Level-1/Level-2 Concept schema consolidation (`consolidate` / `consolidate_relations`), opt-in two-pass BIC hierarchical motif chunking (`consolidate_hierarchical` / `motifs`), recursive answer respecialization, Good-Turing novelty probability and explicit-scope Kneser-Ney continuation weighting, Beta posterior mean (`^`), conservative Wilson LCB (`choose_conservative`), deterministic seeded Thompson sampling (`^~`), correlated answer rows, visible shared answers, immutable Rust Answer values, collapse, grouped input updates, a console that can run commands interactively or from a file, and a browser-local WebAssembly workbench.
 
-Questions preserve complete rows and their source contributions. In Rust, `complete`, `complete_graded`, `consolidate`, and `schemas` expose exact, graded, and schema-backed completion, and the Answer API can branch, choose, sample, adjust, inspect, and read open-world or context-continuation probabilities, while the console exposes answer adjustment through `@+=` and `@-=`, schema consolidation through `consolidate` and `schemas`, and source inspection through `inspect`.
+Questions preserve complete rows and their source contributions. In Rust, `complete`, `complete_graded`, `consolidate`, `consolidate_relations`, `consolidate_hierarchical`, `schemas`, and `motifs` expose exact, graded, schema-backed, and hierarchical motif completion, and the Answer API can branch, choose, choose conservatively, sample, adjust, inspect bipolar posteriors, and read open-world or context-continuation probabilities, while the console exposes `~-`, `@+=`/`@-=`, `consolidate`, `schemas`, `chunk`, `motifs`, and `inspect`.
 
-Relevance is a signed evidence count read as probabilities. `^` chooses the most probable value, and `^~` draws one by probability from a seeded generator. Persistence, partitions on other machines, automatic callbacks, broad language bindings, and a general LLM adapter are not implemented.
+Persistence, partitions on other machines, automatic callbacks, broad language bindings, and a general LLM adapter remain outside the core crate (an append-only JSONL episodic memory sidecar lives alongside the workspace rather than inside `pangine`).
 
 ## Run Pangine
 

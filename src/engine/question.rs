@@ -121,7 +121,7 @@ impl Pangine {
         let sources = percepts
             .iter()
             .flat_map(|percept| {
-                let subconcepts = self.question_source_map(percept);
+                let subconcepts = self.question_source_entries(percept);
                 let candidates = if self.is_global_percept(percept) {
                     subconcepts
                         .as_ref()
@@ -133,14 +133,14 @@ impl Pangine {
                     // experience drops it.
                     self.percept_question_indexes
                         .entry(percept.index())
-                        .or_insert_with(|| PerceptQuestionIndex::from_sources(subconcepts.iter().flat_map(ConceptMap::keys)))
+                        .or_insert_with(|| PerceptQuestionIndex::from_sources(subconcepts.iter().flat_map(BTreeMap::keys)))
                         .candidate_sources(&patterns)
                 };
                 candidates
                     .into_iter()
                     .filter_map(|concept| {
-                        let relevance = subconcepts.as_ref()?.get(&concept)?;
-                        Some(QuestionSource::from_percept(percept.clone(), concept, *relevance))
+                        let &(relevance, evidence) = subconcepts.as_ref()?.get(&concept)?;
+                        Some(QuestionSource::from_percept_with_evidence(percept.clone(), concept, relevance, evidence))
                     })
                     .collect::<Vec<_>>()
             })

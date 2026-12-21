@@ -98,7 +98,8 @@ impl ConceptSchemaView {
 /// Disposable schema index derived for one mutable Percept memory.
 #[derive(Clone, Default)]
 pub(super) struct MemorySchemas {
-    groups: BTreeMap<OutputSignature, TargetGroupSchemas>,
+    pub(super) groups: BTreeMap<OutputSignature, TargetGroupSchemas>,
+    pub(super) target_relations: Option<BTreeSet<String>>,
 }
 
 impl MemorySchemas {
@@ -114,21 +115,21 @@ impl MemorySchemas {
 }
 
 #[derive(Clone)]
-struct TargetGroupSchemas {
-    level1: Vec<InducedSchema>,
-    level2: Vec<InducedSchema>,
+pub(super) struct TargetGroupSchemas {
+    pub(super) level1: Vec<InducedSchema>,
+    pub(super) level2: Vec<InducedSchema>,
     /// All concrete experiences in this output group for coarsest Witten-Bell backoff.
-    concrete_outcomes: Vec<(QuestionSource, ConceptId)>,
+    pub(super) concrete_outcomes: Vec<(QuestionSource, ConceptId)>,
 }
 
 /// Structural signature of a queryable output clause such as `<e0>->[role]->{out}`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct OutputSignature {
-    width: usize,
-    out_pos: usize,
-    anchor_positions: Vec<usize>,
-    fixed_vocab: Vec<(usize, String)>,
-    entity_output: bool,
+pub(super) struct OutputSignature {
+    pub(super) width: usize,
+    pub(super) out_pos: usize,
+    pub(super) anchor_positions: Vec<usize>,
+    pub(super) fixed_vocab: Vec<(usize, String)>,
+    pub(super) entity_output: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -181,7 +182,7 @@ struct SchemaSupportEntry {
 }
 
 #[derive(Clone)]
-struct InducedSchema {
+pub(super) struct InducedSchema {
     tier: SchemaTier,
     concept: ConceptId,
     premise: Vec<Vec<SchemaToken>>,
@@ -209,7 +210,7 @@ impl InducedSchema {
 /// Canonical string-keyed token used internally by the MCS solver so ordering
 /// never depends on engine-local `ConceptId` allocation indices.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum McsAtom {
+pub(super) enum McsAtom {
     Entity(String),
     EntityVar(usize),
     Vocab(String),
@@ -228,21 +229,21 @@ impl McsAtom {
 
 /// Parsed anchored multi-clause query specification for `M4` and `M6`.
 pub(super) struct AnchoredQuery {
-    output_percept: ConceptId,
-    signature: OutputSignature,
-    anchor_entities: Vec<(String, ConceptId)>,
-    premise_clauses: Vec<Vec<McsAtom>>,
-    entity_by_key: BTreeMap<String, ConceptId>,
-    vocab_by_key: BTreeMap<String, ConceptId>,
+    pub(super) output_percept: ConceptId,
+    pub(super) signature: OutputSignature,
+    pub(super) anchor_entities: Vec<(String, ConceptId)>,
+    pub(super) premise_clauses: Vec<Vec<McsAtom>>,
+    pub(super) entity_by_key: BTreeMap<String, ConceptId>,
+    pub(super) vocab_by_key: BTreeMap<String, ConceptId>,
 }
 
-struct ExtractedCase {
-    source: QuestionSource,
-    weight: usize,
-    anchors: Vec<(String, ConceptId)>,
-    raw_output: ConceptId,
-    premise: Vec<Vec<McsAtom>>,
-    entity_by_key: BTreeMap<String, ConceptId>,
+pub(super) struct ExtractedCase {
+    pub(super) source: QuestionSource,
+    pub(super) weight: usize,
+    pub(super) anchors: Vec<(String, ConceptId)>,
+    pub(super) raw_output: ConceptId,
+    pub(super) premise: Vec<Vec<McsAtom>>,
+    pub(super) entity_by_key: BTreeMap<String, ConceptId>,
 }
 
 struct McsResult {
@@ -538,7 +539,7 @@ fn max_common_connected_subgraph(
     McsResult { matched_pairs: search.best_pairs, entity_map: search.best_entity_map, rel_map: search.best_rel_map }
 }
 
-fn is_binary_rel_clause(clause: &[McsAtom]) -> bool {
+pub(super) fn is_binary_rel_clause(clause: &[McsAtom]) -> bool {
     clause.len() == 3 && clause[0].is_entity_slot() && !clause[1].is_entity_slot() && clause[2].is_entity_slot()
 }
 
@@ -558,25 +559,48 @@ impl Pangine {
     /// later mutation to `percept` clears the derived schema index so stale
     /// support counts are never returned.
     pub fn consolidate(&mut self, percept: &ConceptId) -> Option<ConsolidationSummary> {
+        self.consolidate_inner(percept, None)
+    }
+
+    /// Explicitly induces and caches Level-1 and Level-2 Concept schemas for
+    /// `percept`, restricted to output clauses whose relation vocabulary
+    /// matches one of `target_relations`.
+    ///
+    /// Scoping consolidation to the target relation(s) avoids wasting work on
+    /// high-fanout structural relations (such as `[has]`, `[el]`, or graph
+    /// edges) in large relational experiences. Returns `None` if `percept` is
+    /// not mutable, `target_relations` is empty, or any target is not an owned
+    /// named vocabulary Concept.
+    pub fn consolidate_relations(&mut self, percept: &ConceptId, target_relations: &[ConceptId]) -> Option<ConsolidationSummary> {
+        let target_names = self.validate_target_relations(target_relations)?;
+        self.consolidate_inner(percept, Some(target_names))
+    }
+
+    pub(super) fn validate_target_relations(&self, target_relations: &[ConceptId]) -> Option<BTreeSet<String>> {
+        if target_relations.is_empty() {
+            return None;
+        }
+        let mut names = BTreeSet::new();
+        for relation in target_relations {
+            let name = self.get_name(relation)?;
+            names.insert(name.to_owned());
+        }
+        Some(names)
+    }
+
+    pub(super) fn consolidate_with_relation_names(&mut self, percept: &ConceptId, target_names: Option<BTreeSet<String>>) -> Option<ConsolidationSummary> {
+        self.consolidate_inner(percept, target_names)
+    }
+
+    fn consolidate_inner(&mut self, percept: &ConceptId, target_names: Option<BTreeSet<String>>) -> Option<ConsolidationSummary> {
         if !self.is_mutable_percept(percept) {
             return None;
         }
-        let subconcepts = self.percept_subconcepts.get(&percept.index()).cloned().unwrap_or_default();
-        // Order experiences canonically by spelling so induction is invariant
-        // to allocation order and partition routing.
-        let mut ordered_sources: Vec<(String, QuestionSource, usize)> = subconcepts
-            .into_iter()
-            .filter_map(|(concept, relevance)| {
-                let count = usize::try_from(relevance.count()).ok().filter(|&count| count > 0)?;
-                let spelling = self.format_concept(&concept, false);
-                Some((spelling, QuestionSource::from_percept(percept.clone(), concept, relevance), count))
-            })
-            .collect();
-        ordered_sources.sort_by(|left, right| left.0.cmp(&right.0));
+        let ordered_sources = self.canonical_consolidation_sources(percept, true);
         let concrete_experiences = ordered_sources.len();
 
-        let signatures = self.discover_output_signatures(&ordered_sources);
-        let mut memory_schemas = MemorySchemas::default();
+        let signatures = self.discover_target_signatures(&ordered_sources, target_names.as_ref());
+        let mut memory_schemas = MemorySchemas { groups: BTreeMap::new(), target_relations: target_names };
         let mut level1_total = 0_usize;
         let mut level2_total = 0_usize;
 
@@ -599,22 +623,51 @@ impl Pangine {
         Some(ConsolidationSummary { level1_schemas: level1_total, level2_schemas: level2_total, concrete_experiences, output_groups })
     }
 
+    pub(super) fn canonical_consolidation_sources(&self, percept: &ConceptId, include_bipolar_strength: bool) -> Vec<(String, QuestionSource, usize)> {
+        let entries = self.question_source_entries(percept).unwrap_or_default();
+        // Order experiences canonically by spelling so induction is invariant
+        // to allocation order and partition routing.
+        let mut ordered_sources: Vec<(String, QuestionSource, usize)> = entries
+            .into_iter()
+            .filter_map(|(concept, (relevance, evidence))| {
+                let count = usize::try_from(relevance.count()).ok().filter(|&count| count > 0).or_else(|| {
+                    if include_bipolar_strength && evidence.has_negative() {
+                        usize::try_from(evidence.strength()).ok().filter(|&strength| strength > 0)
+                    } else {
+                        None
+                    }
+                })?;
+                let spelling = self.format_concept(&concept, false);
+                Some((spelling, QuestionSource::from_percept_with_evidence(percept.clone(), concept, relevance, evidence), count))
+            })
+            .collect();
+        ordered_sources.sort_by(|left, right| left.0.cmp(&right.0));
+        ordered_sources
+    }
+
     /// Returns the currently consolidated Level-1 and Level-2 schemas for an
-    /// owned Percept, or an empty vector when unconsolidated.
+    /// owned Percept (including Pass-3 motif schemas when hierarchically
+    /// consolidated), or an empty vector when unconsolidated.
     pub fn schemas(&self, percept: &ConceptId) -> Vec<ConceptSchemaView> {
         if !self.is_mutable_percept(percept) {
             return Vec::new();
         }
-        self.percept_schemas.get(&percept.index()).map_or_else(Vec::new, MemorySchemas::views)
+        let mut views = self.percept_schemas.get(&percept.index()).map_or_else(Vec::new, MemorySchemas::views);
+        if let Some(hierarchical) = self.percept_hierarchical.get(&percept.index()) {
+            views.extend(hierarchical.schema_views());
+        }
+        views
     }
 
-    /// Drops any derived schemas cached for `percept` without changing its
-    /// remembered concrete experiences.
+    /// Drops any derived schemas and hierarchical motif chunk indexes cached
+    /// for `percept` without changing its remembered concrete experiences.
     pub fn clear_schemas(&mut self, percept: &ConceptId) -> bool {
         if !self.is_mutable_percept(percept) {
             return false;
         }
-        self.percept_schemas.remove(&percept.index()).is_some()
+        let cleared_flat = self.percept_schemas.remove(&percept.index()).is_some();
+        let cleared_hier = self.percept_hierarchical.remove(&percept.index()).is_some();
+        cleared_flat || cleared_hier
     }
 
     /// Extracts an anchored multi-clause entity query specification when
@@ -720,26 +773,44 @@ impl Pangine {
         })
     }
 
-    fn partial_step_budget(&self) -> usize {
+    pub(super) fn partial_step_budget(&self) -> usize {
         self.generalization_step_budget.clamp(1, PARTIAL_STEP_BUDGET)
     }
 
     /// Runs `M4` (connected partial structure mapping anchored at the queried
     /// output entity) over the supplied concrete sources.
     pub(super) fn partial_entity_completions(&mut self, query: &AnchoredQuery, question: &ConceptId, sources: &[QuestionSource]) -> Vec<Completion> {
+        let pairs = sources.iter().map(|source| (source.concept.clone(), source.clone())).collect::<Vec<_>>();
+        self.partial_entity_completions_from_pairs(query, question, &pairs, true)
+    }
+
+    /// Runs `M4` over `(graph_concept, original_source)` pairs, allowing
+    /// hierarchically re-expressed motif graphs to match quickly while
+    /// tethering every emitted completion to its original concrete source.
+    pub(super) fn partial_entity_completions_from_pairs(
+        &mut self,
+        query: &AnchoredQuery,
+        question: &ConceptId,
+        pairs: &[(ConceptId, QuestionSource)],
+        include_bipolar_strength: bool,
+    ) -> Vec<Completion> {
         let total_q_rels = query.premise_clauses.iter().filter(|clause| is_binary_rel_clause(clause)).count();
         let total_q_clauses = query.premise_clauses.len();
         let step_budget = self.partial_step_budget();
 
         let mut completions = Vec::new();
-        for source in sources {
-            let Ok(weight) = usize::try_from(source.relevance.count()) else {
+        for (graph_concept, source) in pairs {
+            let weight = usize::try_from(source.relevance.count()).ok().filter(|&count| count > 0).or_else(|| {
+                if include_bipolar_strength && source.evidence.has_negative() {
+                    usize::try_from(source.evidence.strength()).ok().filter(|&strength| strength > 0)
+                } else {
+                    None
+                }
+            });
+            let Some(weight) = weight else {
                 continue;
             };
-            if weight == 0 {
-                continue;
-            }
-            let extracted = self.extract_cases_for_query(source, weight, &query.signature);
+            let extracted = self.extract_cases_from_concept(graph_concept, source, weight, &query.signature);
             if extracted.is_empty() {
                 continue;
             }
@@ -833,152 +904,168 @@ impl Pangine {
             let Some(memory_schemas) = self.percept_schemas.get(&percept.index()).cloned() else {
                 continue;
             };
-
-            // A query signature can match a vocab-output group, an entity-output group, or both.
-            let mut matching_groups = Vec::new();
-            for entity_output in [false, true] {
-                let mut sig = query.signature.clone();
-                sig.entity_output = entity_output;
-                if let Some(group) = memory_schemas.groups.get(&sig) {
-                    matching_groups.push((entity_output, group));
-                }
-            }
-            if matching_groups.is_empty() {
-                continue;
-            }
-
-            // Deduplicate every concrete experience to its single finest matched grade.
-            let mut best_by_source = SchemaMatchMap::new();
-            let mut matched_any = false;
-            let mut exact_full_l1 = false;
-
-            for &(entity_output, group) in &matching_groups {
-                for (schemas, tier, rel_bijection) in [(&group.level1, SchemaTier::Level1, false), (&group.level2, SchemaTier::Level2, true)] {
-                    for schema in schemas {
-                        let Some(SchemaQueryMatch { matched_rels, matched_total, entity_map, rel_map }) =
-                            self.match_schema_to_query(schema, &query, rel_bijection, step_budget)
-                        else {
-                            continue;
-                        };
-                        let unmatched_rels = total_q_rels.saturating_sub(matched_rels);
-                        let unmatched_clauses = schema.premise.len().saturating_sub(matched_total);
-                        let is_exact_full_l1 = tier == SchemaTier::Level1 && unmatched_rels == 0 && unmatched_clauses == 0;
-                        let grade = match tier {
-                            SchemaTier::Level1 => CompletionGrade::SchemaL1 {
-                                unmatched_rels,
-                                matched_rels,
-                                unmatched_clauses,
-                                matched_clauses: matched_total,
-                                support: schema.total_support,
-                            },
-                            SchemaTier::Level2 => CompletionGrade::SchemaL2 {
-                                unmatched_rels,
-                                matched_rels,
-                                unmatched_clauses,
-                                matched_clauses: matched_total,
-                                support: schema.total_support,
-                            },
-                        };
-
-                        // Map schema entity variables to query entities and record Level-2
-                        // relation-variable alignments (`[q_rel] ~ [?rk]`). Concrete per-source
-                        // entity alignments (`<q_ent> ~ <case_ent>`) are resolved below per
-                        // supporting experience so `R2` continuation stays context-aware after
-                        // consolidation.
-                        let mut var_to_query_entity = BTreeMap::<usize, ConceptId>::new();
-                        for (schema_atom, query_atom) in &entity_map {
-                            if let (McsAtom::EntityVar(var_idx), McsAtom::Entity(q_name)) = (schema_atom, query_atom) {
-                                if let Some(q_id) = query.entity_by_key.get(q_name) {
-                                    var_to_query_entity.insert(*var_idx, q_id.clone());
-                                }
-                            }
-                        }
-                        let mut rel_alignments = Vec::new();
-                        for (schema_atom, query_atom) in &rel_map {
-                            if let (McsAtom::VocabVar(rel_idx), McsAtom::Vocab(q_name)) = (schema_atom, query_atom) {
-                                if let Some(q_id) = query.vocab_by_key.get(q_name) {
-                                    let var_id = self.reference_vocab_var(&format!("r{rel_idx}"));
-                                    rel_alignments.push(CompletionAlignment::new(q_id.clone(), var_id));
-                                }
-                            }
-                        }
-
-                        if let Some(out_var) = schema.entity_output_var {
-                            let Some(resolved_entity) = var_to_query_entity.get(&out_var).cloned() else {
-                                continue;
-                            };
-                            matched_any = true;
-                            exact_full_l1 |= is_exact_full_l1;
-                            for sources in schema.support.values() {
-                                for entry in sources {
-                                    if exact_sources.contains(&entry.source) {
-                                        continue;
-                                    }
-                                    let alignments = self.schema_source_alignments(&var_to_query_entity, &entry.var_entities, &rel_alignments);
-                                    record_finest_schema_match(
-                                        &mut best_by_source,
-                                        entry.source.clone(),
-                                        resolved_entity.clone(),
-                                        grade,
-                                        Some(schema.concept.clone()),
-                                        alignments,
-                                    );
-                                }
-                            }
-                        } else if !entity_output {
-                            matched_any = true;
-                            exact_full_l1 |= is_exact_full_l1;
-                            for (outcome_key, sources) in &schema.support {
-                                let OutcomeKey::Vocab(label_name) = outcome_key else {
-                                    continue;
-                                };
-                                let outcome_id = self.reference_name(label_name);
-                                for entry in sources {
-                                    if exact_sources.contains(&entry.source) {
-                                        continue;
-                                    }
-                                    let alignments = self.schema_source_alignments(&var_to_query_entity, &entry.var_entities, &rel_alignments);
-                                    record_finest_schema_match(
-                                        &mut best_by_source,
-                                        entry.source.clone(),
-                                        outcome_id.clone(),
-                                        grade,
-                                        Some(schema.concept.clone()),
-                                        alignments,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !matched_any {
-                continue;
-            }
+            let (percept_rows, exact_full_l1) = self.match_memory_schemas_to_query(&memory_schemas, &query, question, exact_sources, total_q_rels, step_budget);
             if exact_full_l1 {
                 covered_percepts.insert(percept.clone());
             }
-
-            // Coarsest global backoff over concrete vocabulary-label outcomes not
-            // already covered by an Exact or finer schema derivation.
-            for &(entity_output, group) in &matching_groups {
-                if entity_output {
-                    continue;
-                }
-                for (source, outcome) in &group.concrete_outcomes {
-                    if !exact_sources.contains(source) && !best_by_source.contains_key(source) {
-                        record_finest_schema_match(&mut best_by_source, source.clone(), outcome.clone(), CompletionGrade::GlobalBackoff, None, Vec::new());
-                    }
-                }
-            }
-
-            for (source, (output_value, grade, schema_concept, alignments)) in best_by_source {
-                completions.push(build_source_completion(question, &query.output_percept, output_value, &source, grade, alignments, schema_concept));
-            }
+            completions.extend(percept_rows);
         }
 
         Some((completions, covered_percepts))
+    }
+
+    pub(super) fn match_memory_schemas_to_query(
+        &mut self,
+        memory_schemas: &MemorySchemas,
+        query: &AnchoredQuery,
+        question: &ConceptId,
+        exact_sources: &BTreeSet<QuestionSource>,
+        total_q_rels: usize,
+        step_budget: usize,
+    ) -> (Vec<Completion>, bool) {
+        // A query signature can match a vocab-output group, an entity-output group, or both.
+        let mut matching_groups = Vec::new();
+        for entity_output in [false, true] {
+            let mut sig = query.signature.clone();
+            sig.entity_output = entity_output;
+            if let Some(group) = memory_schemas.groups.get(&sig) {
+                matching_groups.push((entity_output, group));
+            }
+        }
+        if matching_groups.is_empty() {
+            return (Vec::new(), false);
+        }
+
+        // Deduplicate every concrete experience to its single finest matched grade.
+        let mut best_by_source = SchemaMatchMap::new();
+        let mut matched_any = false;
+        let mut exact_full_l1 = false;
+
+        for &(entity_output, group) in &matching_groups {
+            for (schemas, tier, rel_bijection) in [(&group.level1, SchemaTier::Level1, false), (&group.level2, SchemaTier::Level2, true)] {
+                for schema in schemas {
+                    let Some(SchemaQueryMatch { matched_rels, matched_total, entity_map, rel_map }) =
+                        self.match_schema_to_query(schema, query, rel_bijection, step_budget)
+                    else {
+                        continue;
+                    };
+                    let unmatched_rels = total_q_rels.saturating_sub(matched_rels);
+                    let unmatched_clauses = schema.premise.len().saturating_sub(matched_total);
+                    let is_exact_full_l1 = tier == SchemaTier::Level1 && unmatched_rels == 0 && unmatched_clauses == 0;
+                    let grade = match tier {
+                        SchemaTier::Level1 => CompletionGrade::SchemaL1 {
+                            unmatched_rels,
+                            matched_rels,
+                            unmatched_clauses,
+                            matched_clauses: matched_total,
+                            support: schema.total_support,
+                        },
+                        SchemaTier::Level2 => CompletionGrade::SchemaL2 {
+                            unmatched_rels,
+                            matched_rels,
+                            unmatched_clauses,
+                            matched_clauses: matched_total,
+                            support: schema.total_support,
+                        },
+                    };
+
+                    // Map schema entity variables to query entities and record Level-2
+                    // relation-variable alignments (`[q_rel] ~ [?rk]`). Concrete per-source
+                    // entity alignments (`<q_ent> ~ <case_ent>`) are resolved below per
+                    // supporting experience so `R2` continuation stays context-aware after
+                    // consolidation.
+                    let mut var_to_query_entity = BTreeMap::<usize, ConceptId>::new();
+                    for (schema_atom, query_atom) in &entity_map {
+                        if let (McsAtom::EntityVar(var_idx), McsAtom::Entity(q_name)) = (schema_atom, query_atom) {
+                            if let Some(q_id) = query.entity_by_key.get(q_name) {
+                                var_to_query_entity.insert(*var_idx, q_id.clone());
+                            }
+                        }
+                    }
+                    let mut rel_alignments = Vec::new();
+                    for (schema_atom, query_atom) in &rel_map {
+                        if let (McsAtom::VocabVar(rel_idx), McsAtom::Vocab(q_name)) = (schema_atom, query_atom) {
+                            if let Some(q_id) = query.vocab_by_key.get(q_name) {
+                                let var_id = self.reference_vocab_var(&format!("r{rel_idx}"));
+                                rel_alignments.push(CompletionAlignment::new(q_id.clone(), var_id));
+                            }
+                        }
+                    }
+
+                    if let Some(out_var) = schema.entity_output_var {
+                        let Some(resolved_entity) = var_to_query_entity.get(&out_var).cloned() else {
+                            continue;
+                        };
+                        matched_any = true;
+                        exact_full_l1 |= is_exact_full_l1;
+                        for sources in schema.support.values() {
+                            for entry in sources {
+                                if exact_sources.contains(&entry.source) {
+                                    continue;
+                                }
+                                let alignments = self.schema_source_alignments(&var_to_query_entity, &entry.var_entities, &rel_alignments);
+                                record_finest_schema_match(
+                                    &mut best_by_source,
+                                    entry.source.clone(),
+                                    resolved_entity.clone(),
+                                    grade,
+                                    Some(schema.concept.clone()),
+                                    alignments,
+                                );
+                            }
+                        }
+                    } else if !entity_output {
+                        matched_any = true;
+                        exact_full_l1 |= is_exact_full_l1;
+                        for (outcome_key, sources) in &schema.support {
+                            let OutcomeKey::Vocab(label_name) = outcome_key else {
+                                continue;
+                            };
+                            let outcome_id = self.reference_name(label_name);
+                            for entry in sources {
+                                if exact_sources.contains(&entry.source) {
+                                    continue;
+                                }
+                                let alignments = self.schema_source_alignments(&var_to_query_entity, &entry.var_entities, &rel_alignments);
+                                record_finest_schema_match(
+                                    &mut best_by_source,
+                                    entry.source.clone(),
+                                    outcome_id.clone(),
+                                    grade,
+                                    Some(schema.concept.clone()),
+                                    alignments,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !matched_any {
+            return (Vec::new(), false);
+        }
+
+        // Coarsest global backoff over concrete vocabulary-label outcomes not
+        // already covered by an Exact or finer schema derivation.
+        for &(entity_output, group) in &matching_groups {
+            if entity_output {
+                continue;
+            }
+            for (source, outcome) in &group.concrete_outcomes {
+                if !exact_sources.contains(source) && !best_by_source.contains_key(source) {
+                    record_finest_schema_match(&mut best_by_source, source.clone(), outcome.clone(), CompletionGrade::GlobalBackoff, None, Vec::new());
+                }
+            }
+        }
+
+        let completions = best_by_source
+            .into_iter()
+            .map(|(source, (output_value, grade, schema_concept, alignments))| {
+                build_source_completion(question, &query.output_percept, output_value, &source, grade, alignments, schema_concept)
+            })
+            .collect();
+        (completions, exact_full_l1)
     }
 
     /// Checks whether `schema`'s relational skeleton embeds intact into `query`
@@ -1013,6 +1100,18 @@ impl Pangine {
             return None;
         }
         Some(SchemaQueryMatch { matched_rels, matched_total, entity_map: mcs.entity_map, rel_map: mcs.rel_map })
+    }
+
+    pub(super) fn discover_target_signatures(
+        &self,
+        sources: &[(String, QuestionSource, usize)],
+        target_relations: Option<&BTreeSet<String>>,
+    ) -> Vec<OutputSignature> {
+        let all = self.discover_output_signatures(sources);
+        match target_relations {
+            None => all,
+            Some(targets) => all.into_iter().filter(|sig| sig.fixed_vocab.iter().any(|(_, vocab)| targets.contains(vocab))).collect(),
+        }
     }
 
     fn discover_output_signatures(&self, sources: &[(String, QuestionSource, usize)]) -> Vec<OutputSignature> {
@@ -1112,6 +1211,10 @@ impl Pangine {
                 concrete.push(case);
             }
         }
+        self.induce_target_group_from_cases(signature, concrete)
+    }
+
+    pub(super) fn induce_target_group_from_cases(&mut self, signature: &OutputSignature, concrete: Vec<ExtractedCase>) -> TargetGroupSchemas {
         let concrete_outcomes: Vec<(QuestionSource, ConceptId)> = concrete.iter().map(|case| (case.source.clone(), case.raw_output.clone())).collect();
         if concrete.is_empty() {
             return TargetGroupSchemas { level1: Vec::new(), level2: Vec::new(), concrete_outcomes };
@@ -1432,8 +1535,14 @@ impl Pangine {
         (!clauses.is_empty()).then_some(clauses)
     }
 
-    fn extract_cases_for_query(&self, source: &QuestionSource, weight: usize, query_sig: &OutputSignature) -> Vec<ExtractedCase> {
-        let Some(clauses) = self.extract_ordered_clauses(&source.concept) else {
+    pub(super) fn extract_cases_from_concept(
+        &self,
+        graph_concept: &ConceptId,
+        source: &QuestionSource,
+        weight: usize,
+        query_sig: &OutputSignature,
+    ) -> Vec<ExtractedCase> {
+        let Some(clauses) = self.extract_ordered_clauses(graph_concept) else {
             return Vec::new();
         };
         if clauses.len() < 2 {
@@ -1497,8 +1606,21 @@ impl Pangine {
         results
     }
 
-    fn extract_cases_for_signature(&self, source: &QuestionSource, weight: usize, signature: &OutputSignature) -> Vec<ExtractedCase> {
-        self.extract_cases_for_query(source, weight, signature)
+    pub(super) fn extract_cases_for_signature(&self, source: &QuestionSource, weight: usize, signature: &OutputSignature) -> Vec<ExtractedCase> {
+        self.extract_cases_from_concept(&source.concept, source, weight, signature)
+            .into_iter()
+            .filter(|case| matches!(case.raw_output.0.kind, ConceptKind::Entity(_)) == signature.entity_output)
+            .collect()
+    }
+
+    pub(super) fn extract_cases_for_signature_from_concept(
+        &self,
+        graph_concept: &ConceptId,
+        source: &QuestionSource,
+        weight: usize,
+        signature: &OutputSignature,
+    ) -> Vec<ExtractedCase> {
+        self.extract_cases_from_concept(graph_concept, source, weight, signature)
             .into_iter()
             .filter(|case| matches!(case.raw_output.0.kind, ConceptKind::Entity(_)) == signature.entity_output)
             .collect()

@@ -1,8 +1,8 @@
 //! Canonical Concept interning, engine ownership, and retained Percept state.
 
 use super::{ConceptId, ConceptKind, ConceptMap, LiveConceptAnswer, Pangine, ParseError, ParseResult, ParsedUnionOperand, GLOBAL_PERCEPT_NAME};
-use crate::Relevance;
-use std::collections::{hash_map::DefaultHasher, BTreeSet};
+use crate::{BipolarEvidence, Relevance};
+use std::collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
 
@@ -184,10 +184,24 @@ impl Pangine {
         self.replace_percept_subconcepts(percept, subconcepts, true)
     }
 
-    /// Rewrites this engine's copy of a partitioned memory, which stays in the
-    /// partitions.
-    pub(super) fn write_memory_copy(&mut self, percept: &ConceptId, subconcepts: ConceptMap) -> Option<ConceptId> {
-        self.replace_percept_subconcepts(percept, subconcepts, false)
+    /// Rewrites this engine's copy of a partitioned memory with exact bipolar
+    /// counts, preserving conflicted (`pos == neg > 0`) entries.
+    pub(super) fn write_memory_copy_bipolar(&mut self, percept: &ConceptId, members: BTreeMap<ConceptId, BipolarEvidence>) -> Option<ConceptId> {
+        if !self.is_mutable_percept(percept) || members.iter().any(|(concept, evidence)| !self.owns(concept) || evidence.is_empty()) {
+            return None;
+        }
+        let mut subconcepts = ConceptMap::new();
+        for (concept, evidence) in &members {
+            let net = i64::try_from(evidence.net()).ok()?;
+            if net != 0 {
+                subconcepts.insert(concept.clone(), Relevance::new(net));
+            }
+        }
+        let value = self.replace_percept_subconcepts(percept, subconcepts, false);
+        if !members.is_empty() {
+            self.percept_bipolar_evidence.insert(percept.index(), members);
+        }
+        value
     }
 
     fn replace_percept_subconcepts(&mut self, percept: &ConceptId, subconcepts: ConceptMap, leaves_partitions: bool) -> Option<ConceptId> {
@@ -207,6 +221,8 @@ impl Pangine {
         // previously consolidated schemas are now stale.
         self.percept_question_indexes.remove(&index);
         self.percept_schemas.remove(&index);
+        self.percept_hierarchical.remove(&index);
+        self.percept_bipolar_evidence.remove(&index);
         if subconcepts.is_empty() {
             self.percept_subconcepts.remove(&index);
             self.percept_value_maps.remove(&index);
@@ -249,16 +265,47 @@ impl Pangine {
         Some((value, live))
     }
 
-    pub(super) fn question_source_map(&self, percept: &ConceptId) -> Option<ConceptMap> {
+    pub(super) fn question_source_entries(&self, percept: &ConceptId) -> Option<BTreeMap<ConceptId, (Relevance, BipolarEvidence)>> {
         if self.is_global_percept(percept) {
-            return Some(self.global_concept_map());
+            return Some(self.global_concept_map().into_iter().map(|(concept, _)| (concept, (Relevance::DEFAULT, BipolarEvidence::ONE))).collect());
         }
 
         if let Some((_, live)) = self.live_answer_value(percept) {
             let projection = live.projection(percept)?;
-            return Some(projection.into_iter().map(|concept| (concept, Relevance::DEFAULT)).collect());
+            return Some(projection.into_iter().map(|concept| (concept, (Relevance::DEFAULT, BipolarEvidence::ONE))).collect());
         }
-        self.percept_subconcepts.get(&percept.index()).cloned()
+        if let Some(bipolar) = self.percept_bipolar_evidence.get(&percept.index()) {
+            let entries = bipolar
+                .iter()
+                .map(|(concept, &evidence)| {
+                    let relevance = i64::try_from(evidence.net()).map(Relevance::new).unwrap_or(Relevance::EMPTY);
+                    (concept.clone(), (relevance, evidence))
+                })
+                .collect();
+            return Some(entries);
+        }
+        self.percept_subconcepts.get(&percept.index()).map(|subconcepts| {
+            subconcepts.iter().map(|(concept, &relevance)| (concept.clone(), (relevance, BipolarEvidence::from_relevance(relevance)))).collect()
+        })
+    }
+
+    pub(super) fn memory_bipolar_entries(&self, percept: &ConceptId) -> Vec<(ConceptId, BipolarEvidence)> {
+        if let Some(bipolar) = self.percept_bipolar_evidence.get(&percept.index()) {
+            return bipolar.iter().map(|(concept, &evidence)| (concept.clone(), evidence)).collect();
+        }
+        self.percept_subconcepts
+            .get(&percept.index())
+            .into_iter()
+            .flatten()
+            .map(|(concept, &relevance)| (concept.clone(), BipolarEvidence::from_relevance(relevance)))
+            .collect()
+    }
+
+    pub(super) fn memory_entry_count(&self, percept: &ConceptId) -> usize {
+        if let Some(bipolar) = self.percept_bipolar_evidence.get(&percept.index()) {
+            return bipolar.len();
+        }
+        self.percept_subconcepts.get(&percept.index()).map_or(0, ConceptMap::len)
     }
 
     pub(super) fn shared_live_answer(&self, concept: &ConceptId) -> Option<(ConceptId, LiveConceptAnswer)> {
@@ -293,29 +340,72 @@ impl Pangine {
         Some(value)
     }
 
+    #[cfg(test)]
     pub(super) fn record_experience(&mut self, percept: &ConceptId, experience: &ConceptId) -> Option<()> {
-        self.add_experience(percept, experience, Relevance::DEFAULT)
+        self.add_bipolar_experience(percept, experience, BipolarEvidence::ONE)
     }
 
-    /// Adds a positive count of one experience to a Percept's memory.
-    pub(super) fn add_experience(&mut self, percept: &ConceptId, experience: &ConceptId, count: Relevance) -> Option<()> {
-        if !self.accepts_percept_input(percept, Some(experience)) || count.count() <= 0 {
+    /// Adds confirming and/or refuting observations of one experience to a
+    /// Percept's memory without cancelling `pos` against `neg`.
+    pub(super) fn add_bipolar_experience(&mut self, percept: &ConceptId, experience: &ConceptId, delta: BipolarEvidence) -> Option<()> {
+        if !self.accepts_percept_input(percept, Some(experience)) || delta.is_empty() {
             return None;
         }
+        let pos_delta = i64::try_from(delta.pos()).ok()?;
+        let neg_delta = i64::try_from(delta.neg()).ok()?;
 
         let index = percept.index();
-        let current_relevance = self.percept_subconcepts.get(&index).and_then(|subconcepts| subconcepts.get(experience)).copied().unwrap_or(Relevance::EMPTY);
-        let next_relevance = current_relevance.checked_add(count)?;
-        // The materialized value adds the experience again, whether it is new
-        // or repeated, so recording never rebuilds the whole value.
+        let current_evidence = if let Some(bipolar) = self.percept_bipolar_evidence.get(&index) {
+            bipolar.get(experience).copied().unwrap_or(BipolarEvidence::ZERO)
+        } else {
+            self.percept_subconcepts
+                .get(&index)
+                .and_then(|subconcepts| subconcepts.get(experience))
+                .copied()
+                .map(BipolarEvidence::from_relevance)
+                .unwrap_or(BipolarEvidence::ZERO)
+        };
+        let next_evidence = current_evidence.checked_add(delta)?;
+        let next_net = i64::try_from(next_evidence.net()).ok()?;
+
+        // The materialized value updates incrementally by the net experience
+        // delta, so recording never rebuilds the whole value.
         let mut value_map = if let Some(value_map) = self.percept_value_maps.remove(&index) {
             value_map
         } else {
             let subconcepts = self.percept_subconcepts.get(&index).cloned().unwrap_or_default();
             self.materialized_percept_map(&subconcepts)?
         };
-        self.add_union_concept(&mut value_map, experience.clone(), false, count)?;
-        self.percept_subconcepts.entry(index).or_default().insert(experience.clone(), next_relevance);
+        if pos_delta > 0 {
+            self.add_union_concept(&mut value_map, experience.clone(), false, Relevance::new(pos_delta))?;
+        }
+        if neg_delta > 0 {
+            self.add_union_concept(&mut value_map, experience.clone(), true, Relevance::new(neg_delta))?;
+        }
+
+        if !self.percept_bipolar_evidence.contains_key(&index) {
+            let seeded = self
+                .percept_subconcepts
+                .get(&index)
+                .into_iter()
+                .flatten()
+                .map(|(concept, &relevance)| (concept.clone(), BipolarEvidence::from_relevance(relevance)))
+                .collect::<BTreeMap<_, _>>();
+            self.percept_bipolar_evidence.insert(index, seeded);
+        }
+        self.percept_bipolar_evidence.entry(index).or_default().insert(experience.clone(), next_evidence);
+
+        if next_net == 0 {
+            if let Some(subconcepts) = self.percept_subconcepts.get_mut(&index) {
+                subconcepts.remove(experience);
+                if subconcepts.is_empty() {
+                    self.percept_subconcepts.remove(&index);
+                }
+            }
+        } else {
+            self.percept_subconcepts.entry(index).or_default().insert(experience.clone(), Relevance::new(next_net));
+        }
+
         // An index that a question already built stays current; otherwise the
         // next question builds one from every source.
         if let Some(question_index) = self.percept_question_indexes.get_mut(&index) {
@@ -324,6 +414,7 @@ impl Pangine {
         self.percept_value_maps.insert(index, value_map);
         self.percept_values.remove(&index);
         self.percept_schemas.remove(&index);
+        self.percept_hierarchical.remove(&index);
         Some(())
     }
 

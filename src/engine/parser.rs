@@ -347,6 +347,7 @@ impl Pangine {
             Merge,
             InverseMerge,
             Experience,
+            NegativeExperience,
         }
 
         let action = if parser.consume_str("+=") {
@@ -359,6 +360,8 @@ impl Pangine {
             Action::InverseMerge
         } else if parser.consume_str("~=") {
             Action::Experience
+        } else if parser.consume_str("~-") {
+            Action::NegativeExperience
         } else if parser.consume('=') {
             Action::Assign
         } else {
@@ -381,6 +384,7 @@ impl Pangine {
             Action::Merge => self.perform_merge(&percept, input.as_ref()),
             Action::InverseMerge => self.perform_inverse_merge(&percept, input.as_ref()),
             Action::Experience => self.perform_experience(&percept, input.as_ref()),
+            Action::NegativeExperience => self.perform_negative_experience(&percept, input.as_ref()),
         })
     }
 }

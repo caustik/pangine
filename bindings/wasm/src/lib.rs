@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
-use pangine::{AnswerPossibility, CompletionGrade, ConceptId, ConceptKind, Pangine, Relevance, SchemaTier};
+use pangine::{AnswerPossibility, BipolarPossibility, CompletionGrade, ConceptId, ConceptKind, Pangine, Relevance, SchemaTier};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use wasm_bindgen::prelude::*;
+
+const WILSON_Z_95: f64 = 1.96;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +43,7 @@ struct ConceptEdge {
 #[serde(rename_all = "camelCase")]
 struct InspectionView {
     projection: String,
+    is_bipolar: bool,
     possibilities: Vec<PossibilityView>,
     novelty_probability: f64,
     novelty_probability_text: String,
@@ -51,6 +54,12 @@ struct InspectionView {
 struct PossibilityView {
     value: String,
     count: String,
+    pos: String,
+    neg: String,
+    status: &'static str,
+    beta_mean: f64,
+    beta_variance: f64,
+    wilson_lcb: f64,
     probability: f64,
     probability_text: String,
     complete_rows: usize,
@@ -83,6 +92,22 @@ struct SourceView {
     subject: String,
     concept: String,
     count: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pos: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    neg: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MotifSummaryView {
+    label: String,
+    concept: String,
+    target_relation: String,
+    bic_score: f64,
+    graph_support: String,
+    total_occurrences: String,
+    outcomes: Vec<SchemaOutcomeView>,
 }
 
 #[derive(Serialize)]
@@ -170,22 +195,71 @@ impl SessionCore {
         serde_json::to_string(&views).map_err(|error| error.to_string())
     }
 
+    fn motifs(&mut self, memory: &str) -> Result<String, String> {
+        let percept =
+            self.engine.reference_concept(memory).map_err(|error| error.to_string())?.ok_or_else(|| "motifs expects one mutable Percept memory".to_owned())?;
+        let views = self
+            .engine
+            .motifs(&percept)
+            .into_iter()
+            .map(|motif| {
+                let mut outcomes = motif.outcome_support().iter().map(|(value, count)| (self.engine.format_concept(value, false), *count)).collect::<Vec<_>>();
+                outcomes.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+                MotifSummaryView {
+                    label: self.engine.format_concept(motif.label(), false),
+                    concept: self.engine.format_concept(motif.concept(), false),
+                    target_relation: motif.target_relation().to_owned(),
+                    bic_score: motif.bic_score(),
+                    graph_support: motif.graph_support().to_string(),
+                    total_occurrences: motif.total_occurrences().to_string(),
+                    outcomes: outcomes.into_iter().map(|(value, count)| SchemaOutcomeView { value, count: count.to_string() }).collect(),
+                }
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_string(&views).map_err(|error| error.to_string())
+    }
+
+    fn choose_conservative(&mut self, operand: &str, z: f64) -> Result<String, String> {
+        let projection = self
+            .engine
+            .reference_concept(operand)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "choose_conservative expects one linked Answer operand".to_owned())?;
+        let answer = self.engine.answer_view(&projection).ok_or_else(|| "operand is not part of one linked Answer".to_owned())?;
+        let selected = answer.choose_conservative(&mut self.engine, z);
+        Ok(selected.map_or_else(|| "[]".to_owned(), |choice| self.engine.format_concept(choice.selected(), false)))
+    }
+
     fn inspect(&mut self, operand: &str) -> Result<String, String> {
         let projection =
             self.engine.reference_concept(operand).map_err(|error| error.to_string())?.ok_or_else(|| "inspect expects one linked Answer operand".to_owned())?;
         let answer = self.engine.answer_view(&projection).ok_or_else(|| "operand is not part of one linked Answer".to_owned())?;
+        let is_bipolar = answer.is_bipolar();
         let possibilities = answer.possibilities(&mut self.engine).ok_or_else(|| "linked Answer could not be inspected".to_owned())?;
+        let bipolar_map: BTreeMap<String, BipolarPossibility> = answer
+            .bipolar_possibilities(&mut self.engine)
+            .ok_or_else(|| "linked Answer could not be inspected".to_owned())?
+            .into_iter()
+            .map(|bp| (self.engine.format_concept(bp.value(), false), bp))
+            .collect();
         let novelty = answer.novelty_probability(&mut self.engine).ok_or_else(|| "linked Answer could not be inspected".to_owned())?;
         let view = InspectionView {
             projection: self.engine.format_concept(&projection, false),
-            possibilities: possibilities.iter().map(|possibility| self.possibility_view(possibility)).collect(),
+            is_bipolar,
+            possibilities: possibilities
+                .iter()
+                .map(|possibility| {
+                    let key = self.engine.format_concept(possibility.value(), false);
+                    self.possibility_view(possibility, bipolar_map.get(&key), is_bipolar)
+                })
+                .collect(),
             novelty_probability: novelty.as_f64(),
             novelty_probability_text: novelty.to_string(),
         };
         serde_json::to_string(&view).map_err(|error| error.to_string())
     }
 
-    fn possibility_view(&self, possibility: &AnswerPossibility) -> PossibilityView {
+    fn possibility_view(&self, possibility: &AnswerPossibility, bipolar: Option<&BipolarPossibility>, is_bipolar: bool) -> PossibilityView {
         let support = possibility
             .support()
             .iter()
@@ -202,10 +276,15 @@ impl SessionCore {
                 let sources = support
                     .sources()
                     .iter()
-                    .map(|source| SourceView {
-                        subject: self.engine.format_concept(source.subject(), false),
-                        concept: self.engine.format_concept(source.concept(), false),
-                        count: source.relevance().count().to_string(),
+                    .map(|source| {
+                        let ev = source.evidence();
+                        SourceView {
+                            subject: self.engine.format_concept(source.subject(), false),
+                            concept: self.engine.format_concept(source.concept(), false),
+                            count: source.relevance().count().to_string(),
+                            pos: is_bipolar.then(|| ev.pos().to_string()),
+                            neg: is_bipolar.then(|| ev.neg().to_string()),
+                        }
                     })
                     .collect();
                 let mut alignments = support
@@ -221,9 +300,16 @@ impl SessionCore {
                 SupportView { grade, distance, weight: support.weight().count().to_string(), sources, alignments, schema }
             })
             .collect();
+        let evidence = bipolar.map_or_else(|| possibility.evidence(), BipolarPossibility::evidence);
         PossibilityView {
             value: self.engine.format_concept(possibility.value(), false),
             count: possibility.strength().count().to_string(),
+            pos: evidence.pos().to_string(),
+            neg: evidence.neg().to_string(),
+            status: bipolar.map_or_else(|| evidence.status().as_str(), |bp| bp.status().as_str()),
+            beta_mean: bipolar.map_or_else(|| evidence.beta_mean(1.0, 1.0), BipolarPossibility::beta_mean),
+            beta_variance: bipolar.map_or_else(|| evidence.beta_variance(1.0, 1.0), BipolarPossibility::beta_variance),
+            wilson_lcb: bipolar.map_or_else(|| evidence.wilson_lcb(WILSON_Z_95), |bp| bp.wilson_lcb(WILSON_Z_95)),
             probability: possibility.probability().as_f64(),
             probability_text: possibility.probability().to_string(),
             complete_rows: possibility.complete_rows(),
@@ -414,6 +500,19 @@ impl PangineSession {
     /// Percept as JSON.
     pub fn schemas(&mut self, memory: &str) -> Result<String, JsValue> {
         self.core.schemas(memory).map_err(|error| JsValue::from_str(&error))
+    }
+
+    /// Returns the BIC-discovered hierarchical Pass-1 motifs for one mutable
+    /// memory Percept as JSON (populated after running `chunk {memory} [rel]`).
+    pub fn motifs(&mut self, memory: &str) -> Result<String, JsValue> {
+        self.core.motifs(memory).map_err(|error| JsValue::from_str(&error))
+    }
+
+    /// Chooses the conservative Wilson lower-confidence-bound candidate for
+    /// one linked Answer operand without collapsing the live answer, returning
+    /// its canonical Concept spelling (or `[]` when empty).
+    pub fn choose_conservative(&mut self, operand: &str, z: f64) -> Result<String, JsValue> {
+        self.core.choose_conservative(operand, z).map_err(|error| JsValue::from_str(&error))
     }
 }
 
@@ -729,5 +828,78 @@ mod tests {
         assert_eq!(inspected["possibilities"][0]["support"][0]["grade"], "schema_l2");
         assert!(inspected["possibilities"][0]["support"][0]["schema"].as_str().unwrap().contains("[?r0]"));
         assert_eq!(inspected["noveltyProbabilityText"], "0");
+    }
+
+    #[test]
+    fn bipolar_inspect_and_conservative_choice_expose_epistemic_diagnostics() {
+        let mut session = SessionCore::default();
+        for _ in 0..18 {
+            session.run("{arms} ~= [k]->[steady]").unwrap();
+        }
+        for _ in 0..2 {
+            session.run("{arms} ~- [k]->[steady]").unwrap();
+        }
+        for _ in 0..6 {
+            session.run("{arms} ~= [k]->[small]").unwrap();
+        }
+        for _ in 0..4 {
+            session.run("{arms} ~= [k]->[split]").unwrap();
+            session.run("{arms} ~- [k]->[split]").unwrap();
+        }
+        session.run("{arms} @ [k]->{pick}").unwrap();
+
+        let inspected: serde_json::Value = serde_json::from_str(&session.inspect("{pick}").unwrap()).unwrap();
+        assert_eq!(inspected["isBipolar"], true);
+        let list = inspected["possibilities"].as_array().unwrap();
+        assert_eq!(list[0]["value"], "[small]");
+        assert_eq!(list[0]["pos"], "6");
+        assert_eq!(list[0]["neg"], "0");
+        assert_eq!(list[0]["status"], "supported");
+        assert_eq!(list[0]["probabilityText"], "7/8");
+
+        let steady = list.iter().find(|item| item["value"] == "[steady]").unwrap();
+        assert_eq!(steady["pos"], "18");
+        assert_eq!(steady["neg"], "2");
+        assert_eq!(steady["status"], "supported");
+        assert!(steady["wilsonLcb"].as_f64().unwrap() > list[0]["wilsonLcb"].as_f64().unwrap());
+
+        let split = list.iter().find(|item| item["value"] == "[split]").unwrap();
+        assert_eq!(split["pos"], "4");
+        assert_eq!(split["neg"], "4");
+        assert_eq!(split["status"], "conflicted");
+        assert_eq!(split["support"][0]["sources"][0]["pos"], "4");
+        assert_eq!(split["support"][0]["sources"][0]["neg"], "4");
+
+        // Beta mean (`^`) picks [small] (7/8 = 0.875); conservative Wilson LCB picks [steady] (~0.699).
+        assert_eq!(session.choose_conservative("{pick}", 1.96).unwrap(), "[steady]");
+        assert_eq!(session.run("^{pick}").unwrap(), "[small]");
+    }
+
+    #[test]
+    fn hierarchical_chunk_and_motifs_expose_bic_motifs_and_provenance() {
+        let mut session = SessionCore::default();
+        for i in 0..4 {
+            session
+                .run(&format!(
+                    "{{chem}} ~= (<a{i}>->[elem]->[N])(<a{i}>->[bond]-><b{i}>)(<b{i}>->[elem]->[O])(<a{i}>->[bond]-><c{i}>)(<c{i}>->[elem]->[O])(<a{i}>->[class]->[active])"
+                ))
+                .unwrap();
+            session
+                .run(&format!(
+                    "{{chem}} ~= (<d{i}>->[elem]->[C])(<d{i}>->[bond]-><e{i}>)(<e{i}>->[elem]->[C])(<d{i}>->[bond]-><f{i}>)(<f{i}>->[elem]->[H])(<d{i}>->[class]->[inert])"
+                ))
+                .unwrap();
+        }
+        let chunk_out: serde_json::Value = serde_json::from_str(&session.execute("chunk {chem} [class]").unwrap()).unwrap();
+        assert!(chunk_out["consoleLines"][0].as_str().unwrap().contains("chunked {chem}"));
+        let motifs: serde_json::Value = serde_json::from_str(&session.motifs("{chem}").unwrap()).unwrap();
+        assert!(!motifs.as_array().unwrap().is_empty());
+
+        session
+            .run("{chem} @~ (<q0>->[elem]->[N])(<q0>->[bond]-><q1>)(<q1>->[elem]->[O])(<q0>->[bond]-><q2>)(<q2>->[elem]->[O])(<q0>->[class]->{out})")
+            .unwrap();
+        let inspected: serde_json::Value = serde_json::from_str(&session.inspect("{out}").unwrap()).unwrap();
+        assert_eq!(inspected["possibilities"][0]["value"], "[active]");
+        assert!(!inspected["possibilities"][0]["support"][0]["sources"].as_array().unwrap().is_empty());
     }
 }

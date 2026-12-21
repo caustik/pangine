@@ -6,7 +6,8 @@
 //! fractional bits and integer rounding, so every platform computes the same
 //! values.
 
-use super::CompletionSupport;
+use super::{CompletionGrade, CompletionSupport, CompletionSupportEntries};
+use crate::BipolarEvidence;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +18,9 @@ const FIXED_ONE: u128 = 1 << 64;
 const MILLION: u128 = 1_000_000;
 /// Fractions with larger denominators print as decimals.
 const LARGEST_PRINTED_DENOMINATOR: i128 = 1_000_000;
+/// Default uniform-equivalent prior weight `M = 2.0` (`Beta(1, 1)`) propagated
+/// between grades in hierarchical Beta-Witten-Bell pooling.
+const BIPOLAR_HIERARCHICAL_PRIOR_WEIGHT: f64 = 2.0;
 
 /// A probability read from an answer's evidence.
 ///
@@ -49,6 +53,15 @@ impl Probability {
 
     fn fixed_point(value: u128) -> Self {
         Self(Value::Fixed(value))
+    }
+
+    /// Converts a unit-interval floating-point probability into a deterministic
+    /// 64-bit fixed-point [`Probability`].
+    pub(super) fn from_unit_f64(value: f64) -> Self {
+        let clamped = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
+        let scaled = (clamped * FIXED_ONE as f64).round();
+        let fixed = if scaled >= FIXED_ONE as f64 { FIXED_ONE } else { scaled.max(0.0) as u128 };
+        Self::fixed_point(fixed)
     }
 
     /// Returns the reduced numerator and denominator, or none for a
@@ -179,6 +192,106 @@ pub(super) enum ContinuationLevel<K> {
     Raw(BTreeMap<K, i128>),
     /// Per-context positive evidence maps, each normalized to total continuation weight `1`.
     Normalized(Vec<BTreeMap<K, i128>>),
+}
+
+/// Posterior Beta parameters and summary probability for one candidate outcome
+/// in a bipolar answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct BipolarPosterior {
+    pub(super) evidence: BipolarEvidence,
+    pub(super) finest_grade: CompletionGrade,
+    pub(super) alpha: f64,
+    pub(super) beta: f64,
+    pub(super) probability: Probability,
+}
+
+/// Computes each candidate's Beta posterior from its exact `(pos, neg)`
+/// evidence across completion grades.
+///
+/// Single-grade answers yield exact reduced Laplace fractions
+/// `(pos + 1) / (pos + neg + 2)`. Multi-grade (`@~`) answers pool from the
+/// coarsest grade to the finest via hierarchical Beta-Witten-Bell with
+/// uniform-equivalent prior weight `M = 2.0`, preserving both the shrunk
+/// posterior mean and effective sample size (`alpha + beta`) for Thompson
+/// sampling.
+pub(super) fn bipolar_posteriors<K: Ord + Clone>(support: &CompletionSupportEntries<K>) -> Option<BTreeMap<K, BipolarPosterior>> {
+    let grades = support.values().flat_map(|derivations| derivations.keys().map(|(grade, _, _)| *grade)).collect::<BTreeSet<_>>();
+    if grades.is_empty() {
+        return Some(BTreeMap::new());
+    }
+
+    let single_grade = grades.len() == 1;
+    let finest_grade = *grades.first()?;
+    let num_candidates = support.len();
+    // For any strictly coarser grade `g > finest_grade` when multiple outcomes
+    // compete, precompute each candidate's cumulative positive count at or finer
+    // than `g` so coarser fallback matches are normalized against finer/competing
+    // positive evidence (Dirichlet-Beta marginal) and cannot outrank finer matches.
+    let mut cumulative_pos_by_grade = BTreeMap::<CompletionGrade, u128>::new();
+    let mut candidate_cum_pos = BTreeMap::<(&K, CompletionGrade), u128>::new();
+    if !single_grade && num_candidates > 1 {
+        for (value, derivations) in support {
+            let mut running = 0_u128;
+            for &grade in &grades {
+                let at_grade: u128 =
+                    derivations.iter().filter(|((derivation_grade, _, _), _)| *derivation_grade == grade).map(|(_, (_, ev))| u128::from(ev.pos())).sum();
+                running += at_grade;
+                if grade > finest_grade {
+                    *cumulative_pos_by_grade.entry(grade).or_insert(0) += running;
+                    candidate_cum_pos.insert((value, grade), running);
+                }
+            }
+        }
+    }
+
+    let mut posteriors = BTreeMap::new();
+    for (value, derivations) in support {
+        let total_evidence = derivations.values().try_fold(BipolarEvidence::ZERO, |acc, (_, ev)| acc.checked_add(*ev))?;
+        let candidate_finest_grade = derivations.keys().map(|(grade, _, _)| *grade).min().unwrap_or(finest_grade);
+        let (alpha, beta, probability) = if single_grade {
+            let alpha = total_evidence.pos() as f64 + 1.0;
+            let beta = total_evidence.neg() as f64 + 1.0;
+            let numerator = i128::from(total_evidence.pos()) + 1;
+            let denominator = numerator + i128::from(total_evidence.neg()) + 1;
+            (alpha, beta, Probability::new(numerator, denominator)?)
+        } else {
+            let mut per_grade = BTreeMap::<CompletionGrade, BipolarEvidence>::new();
+            for ((grade, _, _), (_, ev)) in derivations {
+                let entry = per_grade.entry(*grade).or_insert(BipolarEvidence::ZERO);
+                *entry = entry.checked_add(*ev)?;
+            }
+            let mut mu_next = 0.5_f64;
+            let mut last_alpha = 1.0_f64;
+            let mut last_beta = 1.0_f64;
+            for grade in grades.iter().rev() {
+                let ev = per_grade.get(grade).copied().unwrap_or(BipolarEvidence::ZERO);
+                let (alpha, beta) = if *grade > finest_grade && num_candidates > 1 {
+                    if ev.is_empty() {
+                        // This candidate had no residual rows at this coarser grade;
+                        // propagate the incoming prior unmodified so finer-matched
+                        // candidates are not penalized.
+                        (BIPOLAR_HIERARCHICAL_PRIOR_WEIGHT * mu_next, BIPOLAR_HIERARCHICAL_PRIOR_WEIGHT * (1.0 - mu_next))
+                    } else {
+                        let total_cum = cumulative_pos_by_grade.get(grade).copied().unwrap_or(0);
+                        let own_cum = candidate_cum_pos.get(&(value, *grade)).copied().unwrap_or(0);
+                        let other_pos = total_cum.saturating_sub(own_cum);
+                        (
+                            ev.pos() as f64 + BIPOLAR_HIERARCHICAL_PRIOR_WEIGHT * mu_next,
+                            other_pos as f64 + ev.neg() as f64 + BIPOLAR_HIERARCHICAL_PRIOR_WEIGHT * (1.0 - mu_next),
+                        )
+                    }
+                } else {
+                    (ev.pos() as f64 + BIPOLAR_HIERARCHICAL_PRIOR_WEIGHT * mu_next, ev.neg() as f64 + BIPOLAR_HIERARCHICAL_PRIOR_WEIGHT * (1.0 - mu_next))
+                };
+                mu_next = alpha / (alpha + beta);
+                last_alpha = alpha;
+                last_beta = beta;
+            }
+            (last_alpha, last_beta, Probability::from_unit_f64(mu_next))
+        };
+        posteriors.insert(value.clone(), BipolarPosterior { evidence: total_evidence, finest_grade: candidate_finest_grade, alpha, beta, probability });
+    }
+    Some(posteriors)
 }
 
 /// Interpolates probabilities across a hierarchy of raw same-context levels

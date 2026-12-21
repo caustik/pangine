@@ -1,6 +1,6 @@
 //! The interactive console, its help text, and diagnostic output lines.
 
-use super::{format::format_x_coefficient, CompletionGrade, ConceptId, ConceptKind, Pangine, SchemaTier};
+use super::{format::format_x_coefficient, ChunkConfig, CompletionGrade, ConceptId, ConceptKind, Pangine, SchemaTier};
 use crate::Relevance;
 use std::io::{self, Write};
 
@@ -9,6 +9,9 @@ Commands:
   help, h          Show this help
   inspect operand  Show linked values, their probabilities, and their sources
   consolidate {m}  Induce Level-1 and Level-2 Concept schemas for memory {m}
+  consolidate {m} [r] Scope schema consolidation to target relation(s) [r]
+  chunk {m} [r]    Opt-in two-pass BIC hierarchical motif chunking for {m}
+  motifs {m}       List the Pass-1 BIC Motif Concepts cached for memory {m}
   schemas {m}      List the consolidated schemas cached for memory {m}
   seed n           Restart the generator that ^~ draws from at seed n
   partitions [n]   Show the partitions, or divide remembered experience among n
@@ -40,6 +43,7 @@ Percept operations:
   {name} *= expression     Merge unordered Concept members
   {name} /= expression     Inverse merge
   {name} ~= expression     Capture one experience
+  {name} ~- expression     Capture one refuting experience
   subject @ expression       Complete a Concept; return rows and bind holes
   {source} @ expression    Complete one retained Percept source
   {*} @ expression         Complete the global Percept's Concepts
@@ -123,6 +127,7 @@ impl Pangine {
             return Ok(vec!["  no possibilities".to_owned()]);
         }
 
+        let is_bipolar = answer.is_bipolar();
         let mut lines = Vec::new();
         for possibility in &possibilities {
             let marker = if possibility.is_top_tie() { '*' } else { ' ' };
@@ -130,7 +135,13 @@ impl Pangine {
             let row_label = if rows == 1 { "row" } else { "rows" };
             let value = self.format_concept(possibility.value(), false);
             let probability = possibility.probability();
-            lines.push(format!("  {marker} {:+}, p={probability}, {rows} {row_label}: {value}", possibility.strength().count()));
+            if is_bipolar {
+                let ev = possibility.evidence();
+                let status = ev.status();
+                lines.push(format!("  {marker} +{}/-{}, p={probability} ({status}), {rows} {row_label}: {value}", ev.pos(), ev.neg()));
+            } else {
+                lines.push(format!("  {marker} {:+}, p={probability}, {rows} {row_label}: {value}", possibility.strength().count()));
+            }
 
             let mut support = possibility
                 .support()
@@ -141,7 +152,13 @@ impl Pangine {
                         .iter()
                         .map(|source| {
                             let subject = self.format_concept(source.subject(), false);
-                            (subject, self.format_concept(source.concept(), false), self.format_debug_console_member(source.relevance(), source.concept()))
+                            let concept_text = self.format_concept(source.concept(), false);
+                            let member = if is_bipolar {
+                                format!("{} {concept_text}", source.evidence())
+                            } else {
+                                self.format_debug_console_member(source.relevance(), source.concept())
+                            };
+                            (subject, concept_text, member)
                         })
                         .collect::<Vec<_>>();
                     let mut alignments = support
@@ -152,12 +169,12 @@ impl Pangine {
                     alignments.sort();
                     alignments.dedup();
                     let schema = support.schema().map(|schema| self.format_concept(schema, false));
-                    (support.grade(), sources, support.weight().count(), alignments, schema)
+                    (support.grade(), sources, support.weight().count(), support.evidence(), alignments, schema)
                 })
                 .collect::<Vec<_>>();
             support.sort();
 
-            for (grade, sources, weight, alignments, schema) in support {
+            for (grade, sources, weight, support_ev, alignments, schema) in support {
                 let label = match grade {
                     CompletionGrade::Exact => String::new(),
                     CompletionGrade::Composed => " composed".to_owned(),
@@ -171,10 +188,11 @@ impl Pangine {
                     CompletionGrade::SchemaL2 { unmatched_clauses, .. } => format!(" via L2 schema ({unmatched_clauses} unmatched)"),
                     CompletionGrade::GlobalBackoff => " from memory prior".to_owned(),
                 };
+                let weight_label = if is_bipolar { format!("+{}/-{}", support_ev.pos(), support_ev.neg()) } else { format!("{weight:+}") };
                 if let [(subject, source, _)] = sources.as_slice() {
-                    lines.push(format!("      {weight:+}{label} from {subject}: {source}"));
+                    lines.push(format!("      {weight_label}{label} from {subject}: {source}"));
                 } else {
-                    lines.push(format!("      {weight:+}{label} from {} sources:", sources.len()));
+                    lines.push(format!("      {weight_label}{label} from {} sources:", sources.len()));
                     for (subject, _, member) in sources {
                         lines.push(format!("        {subject}: {member}"));
                     }
@@ -248,8 +266,9 @@ impl Pangine {
     }
 
     fn debug_console_consolidate(&mut self, operand: &str) -> Result<Vec<String>, String> {
-        let percept = self.debug_console_memory_percept(operand, "consolidate")?;
-        let summary = self.consolidate(&percept).ok_or_else(|| "consolidate expects one mutable Percept memory".to_owned())?;
+        let (percept, target_relations) = self.debug_console_memory_and_relations(operand, "consolidate")?;
+        let summary = if target_relations.is_empty() { self.consolidate(&percept) } else { self.consolidate_relations(&percept, &target_relations) }
+            .ok_or_else(|| "consolidate expects one mutable Percept memory and optional relation names".to_owned())?;
         let name = self.format_concept(&percept, false);
         Ok(vec![format!(
             "  consolidated {name}: {} L1, {} L2 schemas from {} experiences ({} {})",
@@ -259,6 +278,80 @@ impl Pangine {
             summary.output_groups(),
             if summary.output_groups() == 1 { "group" } else { "groups" }
         )])
+    }
+
+    fn debug_console_chunk(&mut self, operand: &str) -> Result<Vec<String>, String> {
+        let (percept, target_relations) = self.debug_console_memory_and_relations(operand, "chunk")?;
+        let summary = self
+            .consolidate_hierarchical(&percept, &target_relations, ChunkConfig::default())
+            .ok_or_else(|| "chunk expects one mutable Percept memory and optional relation names".to_owned())?;
+        let name = self.format_concept(&percept, false);
+        Ok(vec![format!(
+            "  chunked {name}: {} motifs, {} L1, {} L2 schemas from {} experiences ({} {})",
+            summary.motifs_discovered(),
+            summary.level1_schemas(),
+            summary.level2_schemas(),
+            summary.concrete_experiences(),
+            summary.output_groups(),
+            if summary.output_groups() == 1 { "group" } else { "groups" }
+        )])
+    }
+
+    fn debug_console_motifs(&mut self, operand: &str) -> Result<Vec<String>, String> {
+        let percept = self.debug_console_memory_percept(operand, "motifs")?;
+        let motifs = self.motifs(&percept);
+        if motifs.is_empty() {
+            return Ok(vec!["  no motifs".to_owned()]);
+        }
+        let mut lines = Vec::with_capacity(motifs.len());
+        for motif in motifs {
+            let label = self.format_concept(motif.label(), false);
+            let mut outcomes = motif.outcome_support().iter().map(|(outcome, count)| (self.format_concept(outcome, false), *count)).collect::<Vec<_>>();
+            outcomes.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+            let breakdown = outcomes.into_iter().map(|(label, count)| format!("{label}:{count}")).collect::<Vec<_>>().join(", ");
+            let concept = self.format_concept(motif.concept(), false);
+            lines.push(format!(
+                "  {label} [rel=[{}] graphs={} ({breakdown}) bic={:.2}] {concept}",
+                motif.target_relation(),
+                motif.graph_support(),
+                motif.bic_score()
+            ));
+        }
+        Ok(lines)
+    }
+
+    fn debug_console_memory_and_relations(&mut self, operand: &str, command: &str) -> Result<(ConceptId, Vec<ConceptId>), String> {
+        let operand = operand.trim();
+        let err = || format!("{command} expects one mutable Percept memory and optional relation names");
+        if operand.is_empty() {
+            return Err(err());
+        }
+        let parsed = self.reference_concept(operand).map_err(|error| error.to_string())?.ok_or_else(err)?;
+        if self.is_mutable_percept(&parsed) {
+            return Ok((parsed, Vec::new()));
+        }
+        if !matches!(parsed.0.kind, ConceptKind::Unordered) {
+            return Err(err());
+        }
+        let mut percept = None;
+        let mut relations = Vec::new();
+        for (member, relevance) in self.canonical_entries(&parsed.0.subconcepts) {
+            if relevance != Relevance::DEFAULT {
+                return Err(err());
+            }
+            if self.is_mutable_percept(&member) {
+                if percept.is_some() {
+                    return Err(err());
+                }
+                percept = Some(member);
+            } else if self.get_name(&member).is_some() {
+                relations.push(member);
+            } else {
+                return Err(err());
+            }
+        }
+        let percept = percept.ok_or_else(err)?;
+        Ok((percept, relations))
     }
 
     fn debug_console_schemas(&mut self, operand: &str) -> Result<Vec<String>, String> {
@@ -312,6 +405,12 @@ impl Pangine {
         }
         if let Some(operand) = debug_console_command_operand(line, "consolidate") {
             return Some(self.debug_console_consolidate(operand));
+        }
+        if let Some(operand) = debug_console_command_operand(line, "chunk") {
+            return Some(self.debug_console_chunk(operand));
+        }
+        if let Some(operand) = debug_console_command_operand(line, "motifs") {
+            return Some(self.debug_console_motifs(operand));
         }
         if let Some(operand) = debug_console_command_operand(line, "schemas") {
             return Some(self.debug_console_schemas(operand));
@@ -430,6 +529,7 @@ mod tests {
             "[A]/[B]",
             "x2[A]x3[B]                 Signed evidence counts",
             "{name} ~= expression     Capture one experience",
+            "{name} ~- expression     Capture one refuting experience",
             "subject @ expression       Complete a Concept",
             "{source} @ expression    Complete one retained Percept source",
             "{*} @ expression         Complete the global Percept's Concepts",
@@ -721,5 +821,34 @@ mod tests {
         let inspected = pangine.debug_answer_inspection_lines("{out}").expect("inspect schema answer");
         assert!(inspected.iter().any(|line| line.contains("via L1 schema")), "{inspected:#?}");
         assert!(inspected.iter().any(|line| line.contains("schema:")), "{inspected:#?}");
+    }
+
+    #[test]
+    fn debug_console_inspection_formats_bipolar_counts_and_status() {
+        let mut pangine = Pangine::new();
+        for _ in 0..9 {
+            pangine.reference_concept("{m} ~= [err]->[rerun-unsandboxed]").unwrap();
+        }
+        pangine.reference_concept("{m} ~- [err]->[rerun-unsandboxed]").unwrap();
+        for _ in 0..10 {
+            pangine.reference_concept("{m} ~= [err]->[retry-sandboxed]").unwrap();
+            pangine.reference_concept("{m} ~- [err]->[retry-sandboxed]").unwrap();
+        }
+        for _ in 0..5 {
+            pangine.reference_concept("{m} ~- [err]->[stale-flag]").unwrap();
+        }
+        pangine.reference_concept("{m} @ [err]->{fix}").unwrap();
+
+        assert_eq!(
+            pangine.debug_answer_inspection_lines("{fix}"),
+            Ok(vec![
+                "  * +9/-1, p=5/6 (supported), 1 row: [rerun-unsandboxed]".to_owned(),
+                "      +9/-1 from {m}: [err]->[rerun-unsandboxed]".to_owned(),
+                "    +10/-10, p=1/2 (conflicted), 1 row: [retry-sandboxed]".to_owned(),
+                "      +10/-10 from {m}: [err]->[retry-sandboxed]".to_owned(),
+                "    +0/-5, p=1/7 (demoted), 1 row: [stale-flag]".to_owned(),
+                "      +0/-5 from {m}: [err]->[stale-flag]".to_owned(),
+            ])
+        );
     }
 }

@@ -1,4 +1,4 @@
-use crate::Relevance;
+use crate::{BipolarEvidence, Relevance};
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 mod answer;
 mod choice;
+mod chunking;
 mod completion;
 mod concept_answer;
 mod concept_map;
@@ -26,8 +27,10 @@ mod schema;
 mod test_rng;
 mod transport;
 
-pub use answer::{Answer, AnswerChoice, AnswerPossibility, AnswerSource, AnswerSupport, AnswerView, OpenWorldDistribution};
+pub use answer::{Answer, AnswerChoice, AnswerPossibility, AnswerSource, AnswerSupport, AnswerView, BipolarPossibility, OpenWorldDistribution};
 use choice::SampleGenerator;
+use chunking::HierarchicalMemory;
+pub use chunking::{ChunkConfig, HierarchicalSummary, MotifView};
 pub use completion::{Completion, CompletionAlignment, CompletionEvidence, CompletionGrade, CompletionRemainder, CompletionRemainderSide, CompletionResult};
 use completion::{CompletionBindingOrigin, CompletionOrderedStep, CompletionOrderedWindow, CompletionRoute};
 use concept_answer::{ConceptAnswer, LiveConceptAnswer};
@@ -46,6 +49,10 @@ type DerivationKey = (CompletionGrade, Relevance, BTreeSet<QuestionSource>);
 type CompletionSupport<K> = BTreeMap<K, BTreeMap<DerivationKey, Relevance>>;
 /// Each projected value's derivations and their weights summed across rows.
 type CompletionProjectionSupport = CompletionSupport<ConceptId>;
+/// Each value's derivations with both signed weight and exact bipolar evidence.
+type CompletionSupportEntries<K> = BTreeMap<K, BTreeMap<DerivationKey, (Relevance, BipolarEvidence)>>;
+/// Each projected value's derivations with both signed weight and exact bipolar evidence.
+type CompletionProjectionSupportEntries = CompletionSupportEntries<ConceptId>;
 type QuestionSourceViewKey = (QuestionSource, ConceptId, BTreeMap<ConceptId, ConceptId>);
 type QuestionSourceViews = BTreeMap<QuestionSourceViewKey, BTreeSet<CompletionRoute>>;
 
@@ -71,15 +78,21 @@ struct QuestionSource {
     origin: QuestionSourceOrigin,
     concept: ConceptId,
     relevance: Relevance,
+    evidence: BipolarEvidence,
 }
 
 impl QuestionSource {
+    #[cfg(test)]
     fn from_percept(percept: ConceptId, concept: ConceptId, relevance: Relevance) -> Self {
-        Self { origin: QuestionSourceOrigin::Percept(percept), concept, relevance }
+        Self::from_percept_with_evidence(percept, concept, relevance, BipolarEvidence::from_relevance(relevance))
+    }
+
+    fn from_percept_with_evidence(percept: ConceptId, concept: ConceptId, relevance: Relevance, evidence: BipolarEvidence) -> Self {
+        Self { origin: QuestionSourceOrigin::Percept(percept), concept, relevance, evidence }
     }
 
     fn from_subject(subject: ConceptId) -> Self {
-        Self { origin: QuestionSourceOrigin::Subject, concept: subject, relevance: Relevance::DEFAULT }
+        Self { origin: QuestionSourceOrigin::Subject, concept: subject, relevance: Relevance::DEFAULT, evidence: BipolarEvidence::ONE }
     }
 
     fn subject(&self) -> &ConceptId {
@@ -296,11 +309,18 @@ pub struct Pangine {
     // unordered Concept subconcepts. Keeping the map outside the Rc-backed
     // Concept avoids strong-reference cycles when Percepts contain Percepts.
     percept_subconcepts: BTreeMap<usize, ConceptMap>,
+    // Exact (pos, neg) bipolar evidence counts for remembered experiences,
+    // retaining conflicted (pos == neg > 0) and demoted experiences without
+    // cancelling confirming and refuting observations against each other.
+    percept_bipolar_evidence: BTreeMap<usize, BTreeMap<ConceptId, BipolarEvidence>>,
     // Recursive lookup postings retain complete source identities while
     // allowing questions to skip unrelated experiences.
     percept_question_indexes: BTreeMap<usize, PerceptQuestionIndex>,
     // Disposable Level-1/Level-2 Concept schemas induced by `consolidate`.
     percept_schemas: BTreeMap<usize, MemorySchemas>,
+    // Disposable two-pass BIC hierarchical motif chunking index induced by
+    // explicit opt-in `consolidate_hierarchical`.
+    percept_hierarchical: BTreeMap<usize, HierarchicalMemory>,
     // Disposable materialization cache derived from the Percept subconcepts.
     percept_value_maps: BTreeMap<usize, ConceptMap>,
     // A linked output stores one live answer Concept here. Public value reads
@@ -340,8 +360,10 @@ impl Default for Pangine {
             vocab_vars: BTreeMap::new(),
             percepts: BTreeMap::from([(GLOBAL_PERCEPT_NAME.to_owned(), global_percept)]),
             percept_subconcepts: BTreeMap::new(),
+            percept_bipolar_evidence: BTreeMap::new(),
             percept_question_indexes: BTreeMap::new(),
             percept_schemas: BTreeMap::new(),
+            percept_hierarchical: BTreeMap::new(),
             percept_value_maps: BTreeMap::new(),
             percept_values: BTreeMap::new(),
             current_value_percepts: BTreeSet::new(),
@@ -523,7 +545,8 @@ impl Pangine {
         self.perform_merge_change(percept, merge, true)
     }
 
-    /// Evaluates a complete Concept and adds default relevance to the grounded result under a mutable Percept.
+    /// Evaluates a complete Concept and adds one confirming observation `(1, 0)`
+    /// to the grounded result under a mutable Percept (`~=`).
     ///
     /// Every nested Percept holding a replaceable current value is evaluated
     /// before the experience is retained. Percepts populated by experience
@@ -531,6 +554,20 @@ impl Pangine {
     /// [`Self::evaluate_concept`]. A missing required input value produces no
     /// experience and leaves the target unchanged.
     pub fn perform_experience(&mut self, percept: &ConceptId, experience: Option<&ConceptId>) -> Option<ConceptId> {
+        self.perform_bipolar_experience(percept, experience, BipolarEvidence::ONE)
+    }
+
+    /// Evaluates a complete Concept and adds one refuting observation `(0, 1)`
+    /// to the grounded result under a mutable Percept (`~-`).
+    ///
+    /// Unlike plain Concept union subtraction (`-=`), refuting observations
+    /// increment the experience's negative evidence count without cancelling
+    /// previously recorded positive confirmations.
+    pub fn perform_negative_experience(&mut self, percept: &ConceptId, experience: Option<&ConceptId>) -> Option<ConceptId> {
+        self.perform_bipolar_experience(percept, experience, BipolarEvidence::NEGATIVE_ONE)
+    }
+
+    fn perform_bipolar_experience(&mut self, percept: &ConceptId, experience: Option<&ConceptId>, delta: BipolarEvidence) -> Option<ConceptId> {
         if !self.accepts_percept_input(percept, experience) {
             return None;
         }
@@ -544,9 +581,9 @@ impl Pangine {
             let projection = self.get_value(percept);
             self.set_percept_values(&[(percept.clone(), projection)]).ok()?;
         }
-        self.record_experience(percept, &experience)?;
+        self.add_bipolar_experience(percept, &experience, delta)?;
         self.current_value_percepts.remove(&percept.index());
-        self.remember_in_partitions(percept, &experience);
+        self.remember_in_partitions(percept, &experience, delta);
         self.materialize_percept_value(percept)
     }
 
@@ -694,6 +731,36 @@ impl Pangine {
             self.relevance_entries(concept).unwrap_or_default()
         };
         self.sorted_relevance_entries(map)
+    }
+
+    /// Returns exact [`BipolarEvidence`] entries for a Concept or Percept,
+    /// ordered by descending net balance, total strength, positive count, then
+    /// canonical Concept order.
+    ///
+    /// Unlike [`Self::get_relevance_map`], conflicted remembered experiences
+    /// (`pos == neg > 0`) are preserved rather than disappearing at net zero.
+    pub fn get_bipolar_evidence_map(&self, concept: &ConceptId) -> Vec<(BipolarEvidence, ConceptId)> {
+        let mut entries: Vec<(BipolarEvidence, ConceptId)> = if self.is_global_percept(concept) {
+            self.global_concept_map().into_iter().map(|(concept, _)| (BipolarEvidence::ONE, concept)).collect()
+        } else if self.is_mutable_percept(concept) {
+            if self.live_answer_value(concept).is_some() {
+                self.get_value(concept).into_iter().map(|value| (BipolarEvidence::ONE, value)).collect()
+            } else {
+                self.memory_bipolar_entries(concept).into_iter().map(|(concept, evidence)| (evidence, concept)).collect()
+            }
+        } else {
+            self.relevance_entries(concept)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(relevance, concept)| (BipolarEvidence::from_relevance(relevance), concept))
+                .collect()
+        };
+        entries.sort_by(|(left_ev, left_concept), (right_ev, right_concept)| {
+            (right_ev.net(), right_ev.strength(), right_ev.pos())
+                .cmp(&(left_ev.net(), left_ev.strength(), left_ev.pos()))
+                .then_with(|| self.compare_concepts(left_concept, right_concept))
+        });
+        entries
     }
 
     fn percept_value_map(&mut self, percept: &ConceptId) -> Option<ConceptMap> {

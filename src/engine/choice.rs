@@ -3,22 +3,27 @@
 //! Sampled choice (`^~`) draws a value with probability equal to its share instead, from a seeded generator that each engine owns.
 
 use super::{
-    interpolation::{draw_shares, Probability},
+    interpolation::{draw_shares, BipolarPosterior, Probability},
     ConceptId, ConceptKind, LiveConceptAnswer, Pangine,
 };
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 /// The seed of a new engine's generator, so the same commands draw the same
 /// values in every run.
 const DEFAULT_SAMPLE_SEED: u64 = 0;
 
-/// How `^` and `^~` pick one value.
+/// How `^`, `^~`, and conservative choice pick one value.
 #[derive(Clone, Copy)]
 pub(super) enum Choice {
-    /// `^`: the most probable value, with canonical order breaking a tie.
+    /// `^`: the most probable value (Beta posterior mean on bipolar answers),
+    /// with canonical order breaking ties.
     MostProbable,
-    /// `^~`: a value drawn with probability equal to its share.
+    /// `^~`: a value drawn by probability share (positive-only) or
+    /// deterministic seeded Thompson sampling from `Beta(alpha, beta)` (bipolar).
     Sampled,
+    /// Conservative choice maximizing Wilson lower confidence bound at `z`.
+    Conservative(f64),
 }
 
 /// The generator that `^~` draws from: splitmix64, whose 64 bits of state and
@@ -61,6 +66,62 @@ impl SampleGenerator {
             }
         }
     }
+
+    /// Returns a deterministic uniform float in `[0, 1)` using 53 bits of precision.
+    fn unit_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) / ((1_u64 << 53) as f64)
+    }
+
+    /// Returns a deterministic uniform float bounded strictly inside `(0, 1)`.
+    fn open_unit_f64(&mut self) -> f64 {
+        self.unit_f64().clamp(1e-15, 1.0 - 1e-15)
+    }
+
+    /// Standard normal draw via Box-Muller transform.
+    fn next_normal(&mut self) -> f64 {
+        let u1 = self.open_unit_f64();
+        let u2 = self.unit_f64();
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    }
+
+    /// Marsaglia-Tsang sampler for `Gamma(shape, 1.0)` with Johnk/Ahrens-Dieter
+    /// boost for `0 < shape < 1`.
+    fn next_gamma(&mut self, shape: f64) -> f64 {
+        let k = shape.max(1e-6);
+        if k < 1.0 {
+            let u = self.open_unit_f64();
+            return self.next_gamma(k + 1.0) * u.powf(1.0 / k);
+        }
+        let d = k - 1.0 / 3.0;
+        let c = 1.0 / (9.0 * d).sqrt();
+        loop {
+            let x = self.next_normal();
+            let v_root = 1.0 + c * x;
+            if v_root <= 0.0 {
+                continue;
+            }
+            let v = v_root * v_root * v_root;
+            let u = self.open_unit_f64();
+            if u < 1.0 - 0.0331 * x * x * x * x {
+                return d * v;
+            }
+            if u.ln() < 0.5 * x * x + d * (1.0 - v + v.ln()) {
+                return d * v;
+            }
+        }
+    }
+
+    /// Exact deterministic `Beta(alpha, beta)` sample for Thompson sampling `^~`.
+    pub(super) fn next_beta(&mut self, alpha: f64, beta: f64) -> f64 {
+        let x = self.next_gamma(alpha);
+        let y = self.next_gamma(beta);
+        let sum = x + y;
+        if sum <= 0.0 || !sum.is_finite() {
+            0.5
+        } else {
+            (x / sum).clamp(0.0, 1.0)
+        }
+    }
 }
 
 impl Pangine {
@@ -88,7 +149,9 @@ impl Pangine {
 
         let members = concept.0.subconcepts.iter();
         match choice {
-            Choice::MostProbable => self.select_greatest_positive(members.map(|(candidate, relevance)| (candidate, relevance.count()))),
+            Choice::MostProbable | Choice::Conservative(_) => {
+                self.select_greatest_positive(members.map(|(candidate, relevance)| (candidate, relevance.count())))
+            }
             Choice::Sampled => {
                 self.draw_weighted(members.filter_map(|(candidate, relevance)| Some((candidate.clone(), u128::try_from(relevance.count()).ok()?))))
             }
@@ -127,8 +190,67 @@ impl Pangine {
     // a graded one reads from its complete rows.
     pub(super) fn select_projection_candidate(&mut self, probabilities: BTreeMap<ConceptId, Probability>, choice: Choice) -> Option<ConceptId> {
         match choice {
-            Choice::MostProbable => self.select_most_probable(probabilities),
+            Choice::MostProbable | Choice::Conservative(_) => self.select_most_probable(probabilities),
             Choice::Sampled => self.draw_weighted(draw_shares(&probabilities)),
+        }
+    }
+
+    // Selects one candidate from bipolar Beta posteriors:
+    // - `MostProbable`: highest Beta posterior mean, then highest total strength,
+    //   then earliest canonical spelling.
+    // - `Conservative(z)`: highest Wilson lower confidence bound at `z`, then
+    //   highest Beta posterior mean, then highest total strength, then canonical spelling.
+    // - `Sampled`: deterministic seeded Thompson sampling from `Beta(alpha, beta)`
+    //   evaluated in canonical spelling order so partition routing never changes draws.
+    pub(super) fn select_bipolar_candidate(&mut self, posteriors: BTreeMap<ConceptId, BipolarPosterior>, choice: Choice) -> Option<ConceptId> {
+        let mut candidates =
+            posteriors.into_iter().map(|(candidate, posterior)| (self.format_concept(&candidate, false), candidate, posterior)).collect::<Vec<_>>();
+        candidates.sort_by(|(left, ..), (right, ..)| left.cmp(right));
+
+        match choice {
+            Choice::MostProbable => candidates
+                .into_iter()
+                .max_by(|(left_name, _, left), (right_name, _, right)| {
+                    left.probability
+                        .cmp(&right.probability)
+                        .then_with(|| left.evidence.strength().cmp(&right.evidence.strength()))
+                        .then_with(|| right_name.cmp(left_name))
+                })
+                .map(|(_, candidate, _)| candidate),
+            Choice::Conservative(z) => candidates
+                .into_iter()
+                .max_by(|(left_name, _, left), (right_name, _, right)| {
+                    let left_not_demoted = left.evidence.status() != crate::EpistemicStatus::Demoted;
+                    let right_not_demoted = right.evidence.status() != crate::EpistemicStatus::Demoted;
+                    let left_lcb = left.evidence.wilson_lcb(z);
+                    let right_lcb = right.evidence.wilson_lcb(z);
+                    left_not_demoted
+                        .cmp(&right_not_demoted)
+                        .then_with(|| right.finest_grade.cmp(&left.finest_grade))
+                        .then_with(|| left_lcb.total_cmp(&right_lcb))
+                        .then_with(|| left.probability.cmp(&right.probability))
+                        .then_with(|| left.evidence.strength().cmp(&right.evidence.strength()))
+                        .then_with(|| right_name.cmp(left_name))
+                })
+                .map(|(_, candidate, _)| candidate),
+            Choice::Sampled => {
+                let mut best: Option<(f64, String, ConceptId)> = None;
+                for (name, candidate, posterior) in candidates {
+                    let draw = self.sampler.next_beta(posterior.alpha, posterior.beta);
+                    let replace = match &best {
+                        None => true,
+                        Some((best_draw, best_name, _)) => match draw.total_cmp(best_draw) {
+                            Ordering::Greater => true,
+                            Ordering::Equal => name < *best_name,
+                            Ordering::Less => false,
+                        },
+                    };
+                    if replace {
+                        best = Some((draw, name, candidate));
+                    }
+                }
+                best.map(|(_, _, candidate)| candidate)
+            }
         }
     }
 
@@ -202,5 +324,23 @@ mod tests {
 
         let near_the_top = u128::MAX / 3 * 2;
         assert!((0..100).all(|_| generator.below(near_the_top).is_some_and(|draw| draw < near_the_top)));
+    }
+
+    #[test]
+    fn beta_sampler_is_deterministic_and_matches_posterior_means() {
+        let mut first = SampleGenerator { state: 42 };
+        let mut second = SampleGenerator { state: 42 };
+        for (alpha, beta, expected_mean) in [(1.0, 1.0, 0.5), (10.0, 2.0, 10.0 / 12.0), (0.5, 0.5, 0.5), (2.0, 8.0, 0.2)] {
+            let mut sum = 0.0;
+            for _ in 0..4_000 {
+                let a = first.next_beta(alpha, beta);
+                let b = second.next_beta(alpha, beta);
+                assert_eq!(a.to_bits(), b.to_bits());
+                assert!((0.0..=1.0).contains(&a));
+                sum += a;
+            }
+            let mean = sum / 4_000.0;
+            assert!((mean - expected_mean).abs() < 0.025, "Beta({alpha}, {beta}) mean {mean} vs {expected_mean}");
+        }
     }
 }
