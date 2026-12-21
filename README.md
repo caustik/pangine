@@ -103,7 +103,7 @@ A row joined from separate experiences weighs the product of their counts, the n
 
 For outcomes that can both succeed and fail, Pangine 3.0 also provides `{memory} ~- expression` to record a **refuting (negative) experience** alongside `{memory} ~= expression` without cancelling it out of the index. Each remembered experience keeps an exact `(pos, neg)` `BipolarEvidence` pair:
 
-- **Unknown `(0, 0)`**, **Supported** (`pos > neg`), **Demoted** (`neg > pos`), and **Conflicted** (`pos == neg > 0`, or both sides above 25% with total strength `>= 4`) stay distinct—so `[5 worked, 5 failed]` is never confused with `[0 worked, 0 failed]`.
+- **Unknown `(0, 0)`**, **Supported** (`pos > neg`), **Demoted** (`neg > pos`), and **Conflicted** (`pos == neg > 0`, or both sides above 25% with total strength `>= 4`) stay distinct, so `[5 worked, 5 failed]` is never confused with `[0 worked, 0 failed]`.
 - Joining two bipolar sources uses the exact noisy-AND commutative semiring `(p1*p2, p1*n2 + n1*p2 + n1*n2)` so two refuting chains never invert into fake positive support (`(-1) * (-1) != +1`), while remaining 100% partition-invariant.
 - On bipolar answers, `^` maximizes the `Beta(pos + 1, neg + 1)` posterior mean (pooled across grades via hierarchical Beta-Witten-Bell on `@~`), `AnswerView::choose_conservative(z)` maximizes the conservative Wilson score lower bound, and `^~` runs **deterministic seeded Thompson sampling** directly from each candidate's `Beta(alpha, beta)` posterior. Plain Concept algebra (`[A]![A] = []`) is completely unchanged.
 
@@ -412,7 +412,7 @@ Pangine 3.0 includes the parser, canonical Concept graph (with distinct vocabula
 
 Questions preserve complete rows and their source contributions. In Rust, `complete`, `complete_graded`, `consolidate`, `consolidate_relations`, `consolidate_hierarchical`, `schemas`, and `motifs` expose exact, graded, schema-backed, and hierarchical motif completion, and the Answer API can branch, choose, choose conservatively, sample, adjust, inspect bipolar posteriors, and read open-world or context-continuation probabilities, while the console exposes `~-`, `@+=`/`@-=`, `consolidate`, `schemas`, `chunk`, `motifs`, and `inspect`.
 
-Persistence, partitions on other machines, automatic callbacks, broad language bindings, and a general LLM adapter remain outside the core crate (an append-only JSONL episodic memory sidecar lives alongside the workspace rather than inside `pangine`).
+Persistence, partitions on other machines, automatic callbacks, broad language bindings, and a general LLM adapter are not implemented.
 
 ## Run Pangine
 
